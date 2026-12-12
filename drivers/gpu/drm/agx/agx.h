@@ -56,6 +56,7 @@ struct agx_device {
 	void *buf;
 	dma_addr_t pa;
 	u32 off;
+	u32 poff;			/* cached part of the chunk */
 	bool ready;
 	u32 B, C, stats_cp, gen, gen_fw;
 	u32 pc[AGX_NR_CTX];		/* page catalogue per context */
@@ -74,6 +75,8 @@ struct agx_device {
 		 */
 		struct agx_rn_cmd {
 			u32 ta, frag, scratch, init, barrier;
+			u32 ta_x, frag_x;	/* event control */
+			u32 ta_u, frag_u;	/* microsequence */
 		} cmd[AGX_RN_CMDS];
 		struct agx_rn_set {
 			bool inited;

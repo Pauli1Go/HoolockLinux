@@ -69,6 +69,28 @@ static unsigned int pipeline = 1;
 module_param(pipeline, uint, 0644);
 
 /*
+ * The firmware maps the chunk through the mem-desc table, uncached with
+ * flags 1 and cached with flags 3 (FUN at 0x25618: 0x41b or 0x11b plus an
+ * invalidate). Uncached memory is coherent with this side but every access
+ * of the firmware's CPU goes to RAM. The top AGX_PRIV_SIZE of the chunk is
+ * mapped cached and holds the classes set here: 1 RegionC, 2 hwdata A and B,
+ * 4 queue bookkeeping, 8 job commands, 16 buffer manager, 32 microsequences,
+ * 64 event control, 128 job scratch.
+ */
+static unsigned int cached;
+module_param(cached, uint, 0444);
+#define AGX_PRIV_SIZE	SZ_1M
+#define AGX_PRIV_OFF	(AGX_CHUNK_SIZE - AGX_PRIV_SIZE)
+#define CL_C		1
+#define CL_HW		2
+#define CL_QUEUE	4
+#define CL_CMD		8
+#define CL_BUF		16
+#define CL_USEQ		32	/* microsequences, flushed with their size */
+#define CL_EVC		64
+#define CL_SCRATCH	128
+
+/*
  * The run message's last word, Asahi's is_new: 1 sets it on every kick, as
  * this driver always did, 0 only on a queue's first.
  */
@@ -125,11 +147,27 @@ static u32 agx_alloc(struct agx_device *agx, u32 n, u32 align)
 {
 	u32 o = ALIGN(agx->off, align);
 
-	if (WARN_ON(o + n > AGX_CHUNK_SIZE)) {
+	if (WARN_ON(o + n > (cached ? AGX_PRIV_OFF : AGX_CHUNK_SIZE))) {
 		agx->off = AGX_CHUNK_SIZE + 1;	/* see agx_render_init() */
 		return 0;
 	}
 	agx->off = o + n;
+	return o;
+}
+
+/* From the cached part of the chunk when the class is selected. */
+static u32 agx_alloc_c(struct agx_device *agx, u32 n, u32 align, u32 cl)
+{
+	u32 o;
+
+	if (!(cached & cl))
+		return agx_alloc(agx, n, align);
+	o = ALIGN(max_t(u32, agx->poff, AGX_PRIV_OFF), align);
+	if (WARN_ON(o + n > AGX_CHUNK_SIZE)) {
+		agx->off = AGX_CHUNK_SIZE + 1;
+		return 0;
+	}
+	agx->poff = o + n;
 	return o;
 }
 
@@ -240,7 +278,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	int i, j;
 
 	B = agx->B = agx_alloc(agx, 0x8000, 0x4000);	/* RegionB */
-	C = agx->C = agx_alloc(agx, 0x10000, 0x4000);	/* RegionC */
+	C = agx->C = agx_alloc_c(agx, 0x10000, 0x4000, CL_C);	/* RegionC */
 	/* Firmware mem-desc ring: {state, 256 entries of 0x14}. */
 	st = agx_alloc(agx, 0x4000, 0x4000);
 	put64(agx, st, fw_va(agx_alloc(agx, 0x100, 0x100)));
@@ -252,9 +290,10 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		put64(agx, B + i * 0x10, fw_va(agx->chan_state[i]));
 		put64(agx, B + i * 0x10 + 8, fw_va(agx->chan_ring[i]));
 	}
-	hb = agx_alloc(agx, 0x4000, 0x4000);
+	hb = agx_alloc_c(agx, 0x4000, 0x4000, CL_HW);
 	for (i = 0; i < ARRAY_SIZE(bufs); i++)
-		put64(agx, B + bufs[i].off, fw_va(agx_alloc(agx, bufs[i].size, 0x4000)));
+		put64(agx, B + bufs[i].off, fw_va(agx_alloc_c(agx, bufs[i].size, 0x4000,
+							      bufs[i].off == 0x188 ? CL_HW : 0)));
 	put64(agx, B + 0x1a0, fw_va(hb));
 	put64(agx, B + 0x1a8, fw_va(hb));
 	ha = fw_off(get_unaligned_le64(agx->buf + B + 0x188));
@@ -370,8 +409,14 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	/* Mem-desc table: va, pa >> 12, 0, 16K pages, flags */
 	put_unaligned_le64(AGX_CHUNK_VA, table);
 	put_unaligned_le32(agx->pa >> 12, table + 8);
-	put_unaligned_le16(AGX_CHUNK_SIZE >> 14, table + 0x10);
+	put_unaligned_le16((cached ? AGX_PRIV_OFF : AGX_CHUNK_SIZE) >> 14, table + 0x10);
 	put_unaligned_le16(1, table + 0x12);
+	if (cached) {
+		put_unaligned_le64(AGX_CHUNK_VA + AGX_PRIV_OFF, table + 0x14);
+		put_unaligned_le32((agx->pa + AGX_PRIV_OFF) >> 12, table + 0x14 + 8);
+		put_unaligned_le16(AGX_PRIV_SIZE >> 14, table + 0x14 + 0x10);
+		put_unaligned_le16(3, table + 0x14 + 0x12);
+	}
 
 	put_unaligned_le64(fw_va(B), init + 3 * 8);
 	put_unaligned_le64(fw_va(C), init + 4 * 8);
@@ -394,7 +439,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		put_unaligned_le64(lv[i].im, p + 0x18);
 	}
 	put_unaligned_le64(table_pa, init + 0x13 * 8);
-	put_unaligned_le64(1, init + 0x14 * 8);
+	put_unaligned_le64(cached ? 2 : 1, init + 0x14 * 8);
 }
 
 /* Event and KTrace: mark everything read, so the rings never fill. */
@@ -429,12 +474,12 @@ static void agx_queue(struct agx_device *agx, struct agx_fwq *q, u32 units)
 {
 	u32 ptrs, jl, gbuf, ctx, info;
 
-	ptrs = agx_alloc(agx, 0x100, 0x100);
+	ptrs = agx_alloc_c(agx, 0x100, 0x100, CL_QUEUE);
 	q->ring = agx_alloc(agx, RING_SIZE * 8, 0x100);
-	jl = agx_alloc(agx, 0x100, 0x100);
-	gbuf = agx_alloc(agx, 0x4000, 0x4000);
-	ctx = agx_alloc(agx, 0x100, 0x100);
-	info = q->info = agx_alloc(agx, 0x100, 0x100);
+	jl = agx_alloc_c(agx, 0x100, 0x100, CL_QUEUE);
+	gbuf = agx_alloc_c(agx, 0x4000, 0x4000, CL_QUEUE);
+	ctx = agx_alloc_c(agx, 0x100, 0x100, CL_QUEUE);
+	info = q->info = agx_alloc_c(agx, 0x100, 0x100, CL_QUEUE);
 
 	put32(agx, ptrs + 0x50, RING_SIZE);
 	/* job list, a TAILQ head {first, last = &first} */
@@ -654,11 +699,11 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	rs->tpc = agx_alloc(agx, t.tpc_pages * SZ_4K, AGX_PAGE);
 	rs->heapmeta = agx_alloc(agx, AGX_PAGE, AGX_PAGE);
 	rs->pre = agx_alloc(agx, 3 * AGX_PAGE, AGX_PAGE);
-	bmd = rs->bmd = agx_alloc(agx, 0x100, 0x100);
-	bms = rs->bms = agx_alloc(agx, 0x100, 0x100);
+	bmd = rs->bmd = agx_alloc_c(agx, 0x100, 0x100, CL_BUF);
+	bms = rs->bms = agx_alloc_c(agx, 0x100, 0x100, CL_BUF);
 	plist = agx_alloc(agx, RN_MAX_BLOCKS * 32 * 4, AGX_PAGE);
-	blist = agx_alloc(agx, 0x20 * RN_MAX_BLOCKS, 0x100);
-	bctl = agx_alloc(agx, 0x40, 0x40);
+	blist = agx_alloc_c(agx, 0x20 * RN_MAX_BLOCKS, 0x100, CL_BUF);
+	bctl = agx_alloc_c(agx, 0x40, 0x40, CL_BUF);
 
 	/* 8M of heap is too much for the chunk; 1M ran out at 3000 draws */
 	pages = 0;
@@ -714,11 +759,21 @@ static int agx_render_init(struct agx_device *agx)
 	for (i = 0; i < AGX_RN_CMDS; i++) {
 		struct agx_rn_cmd *rc = &agx->rn.cmd[i];
 
-		rc->ta = agx_alloc(agx, 0x900, 0x100);	/* cmd, evc +0x600, useq +0x700 */
-		rc->frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
-		rc->scratch = agx_alloc(agx, 0x100, 0x100);
-		rc->init = agx_alloc(agx, 0x40, 0x40);
-		rc->barrier = agx_alloc(agx, 0x40, 0x40);
+		/*
+		 * The firmware flushes its cache for a command's own structure
+		 * when it takes it off the ring (FUN at 0x1f640: 0x5e0 bytes
+		 * for a TA job, 0x940 for a 3D one), so those can sit in the
+		 * cached part. Event control and microsequence stay outside.
+		 */
+		rc->ta = agx_alloc_c(agx, 0x600, 0x100, CL_CMD);
+		rc->ta_x = agx_alloc_c(agx, 0x100, 0x100, CL_EVC);
+		rc->ta_u = agx_alloc_c(agx, 0x200, 0x100, CL_USEQ);
+		rc->frag = agx_alloc_c(agx, 0xa00, 0x100, CL_CMD);
+		rc->frag_x = agx_alloc_c(agx, 0x100, 0x100, CL_EVC);
+		rc->frag_u = agx_alloc_c(agx, 0x200, 0x100, CL_USEQ);
+		rc->scratch = agx_alloc_c(agx, 0x100, 0x100, CL_SCRATCH);
+		rc->init = agx_alloc_c(agx, 0x80, 0x80, CL_CMD);
+		rc->barrier = agx_alloc_c(agx, 0x80, 0x80, CL_CMD);
 	}
 	for (i = 0; i < AGX_RN_SETS; i++) {
 		agx->rn.set[i].stamps = agx_alloc(agx, 0x100, 0x100);
@@ -726,7 +781,8 @@ static int agx_render_init(struct agx_device *agx)
 		if (ret)
 			return ret;
 	}
-	dev_info(agx->dev, "chunk: %#x of %#x used\n", agx->off, AGX_CHUNK_SIZE);
+	dev_info(agx->dev, "chunk: %#x of %#x used, cached classes %#x up to %#x\n", agx->off,
+		 cached ? AGX_PRIV_OFF : AGX_CHUNK_SIZE, cached, agx->poff);
 	return agx->off > AGX_CHUNK_SIZE ? -ENOMEM : 0;
 }
 
@@ -764,7 +820,7 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 		  struct agx_rn_cmd *rc, u32 ctx, const struct drm_asahi_cmd_render *r,
 		  const struct rn_tiling *t, u64 utile)
 {
-	u32 cmd = rc->ta, evc = cmd + 0x600, useq = cmd + 0x700;
+	u32 cmd = rc->ta, evc = rc->ta_x, useq = rc->ta_u;
 	u32 sc = rc->scratch, bmd = rs->bmd, bms = rs->bms;
 	u32 stats = rn_stats(agx, 0x170) + 4, fin = useq + 0x88, i, n = rs - agx->rn.set;
 	const u64 r64[] = {
@@ -782,7 +838,9 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 		t->tpm, t->tpc_pages, 0x100, 0x8000,
 	};
 
-	memset(agx->buf + cmd, 0, 0x900);
+	memset(agx->buf + cmd, 0, 0x600);
+	memset(agx->buf + evc, 0, 0x100);
+	memset(agx->buf + useq, 0, 0x200);
 	for (i = 0; i < ARRAY_SIZE(r64); i++)
 		put64(agx, cmd + 0x40 + 8 * i, r64[i]);
 	for (i = 0; i < ARRAY_SIZE(r32); i++)
@@ -847,7 +905,7 @@ static void rn_frag(struct agx_device *agx, struct agx_rn_set *rs,
 		    struct agx_rn_cmd *rc, u32 ctx, const struct drm_asahi_cmd_render *r,
 		    const struct rn_tiling *t, u64 utile)
 {
-	u32 cmd = rc->frag, evc = cmd + 0xa00, useq = cmd + 0xb00;
+	u32 cmd = rc->frag, evc = rc->frag_x, useq = rc->frag_u;
 	u32 sc = rc->scratch, bms = rs->bms;
 	u32 stats = rn_stats(agx, 0x178) + 8, fin = useq + 0xa8, i, n = rs - agx->rn.set;
 	u32 tib = DIV_ROUND_UP(r->utile_width_px * r->utile_height_px * r->samples *
@@ -880,7 +938,9 @@ static void rn_frag(struct agx_device *agx, struct agx_rn_set *rs,
 		0x1f, 0, 0, 1, 0,
 	};
 
-	memset(agx->buf + cmd, 0, 0xd00);
+	memset(agx->buf + cmd, 0, 0xa00);
+	memset(agx->buf + evc, 0, 0x100);
+	memset(agx->buf + useq, 0, 0x200);
 	for (i = 0; i < ARRAY_SIZE(r64); i++)
 		put64(agx, cmd + 0x80 + 8 * i, r64[i]);
 	for (i = 0; i < ARRAY_SIZE(r32); i++)
@@ -1306,7 +1366,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	apple_rtkit_send_message(agx->rtk, EP_MSGS, MSG_INIT | init_pa, NULL, false);
 	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->C + 0xb198), v, v,
 				 10000, 2000000);
-	if (ret)
+	if (ret && !(cached & CL_C))
 		return dev_err_probe(dev, ret, "firmware did not take the init block\n");
 	dev_info(dev, "step: init block taken, device control\n");
 	msleep(300);
@@ -1330,10 +1390,10 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	agx_queue(agx, &agx->taq, 1);
 	agx_queue(agx, &agx->fragq, 0);
 	for (i = 0; i < NR_SLOTS; i++) {
-		agx->slot[i].cmd = agx_alloc(agx, 0x300, 0x100);
-		agx->slot[i].evc = agx_alloc(agx, 0x100, 0x100);
-		agx->slot[i].useq = agx_alloc(agx, 0x200, 0x100);
-		agx->slot[i].scratch = agx_alloc(agx, 0x100, 0x100);
+		agx->slot[i].cmd = agx_alloc_c(agx, 0x300, 0x100, CL_CMD);
+		agx->slot[i].evc = agx_alloc_c(agx, 0x100, 0x100, CL_EVC);
+		agx->slot[i].useq = agx_alloc_c(agx, 0x200, 0x100, CL_USEQ);
+		agx->slot[i].scratch = agx_alloc_c(agx, 0x100, 0x100, CL_SCRATCH);
 	}
 	ret = agx_render_init(agx);
 	if (ret)
