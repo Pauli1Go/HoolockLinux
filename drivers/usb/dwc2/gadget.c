@@ -4636,6 +4636,21 @@ static void dwc2_apple_readdress(struct work_struct *work)
 	slow = ++dwc2_apple_retries > DWC2_APPLE_RETRY_LIMIT;
 
 	/*
+	 * RUN533: no restarts for ever. A restart runs the core reset under the
+	 * lock with interrupts off and stops this CPU for about 155 ms; every
+	 * 15 s without a host (on a dongle, or with nothing plugged in) that
+	 * was an audible and visible hitch. After the quick tries, wait for a
+	 * bus reset or a new pull-up, which both start them again.
+	 */
+	if (slow) {
+		dwc2_apple_active = false;
+		spin_unlock_irqrestore(&hsotg->lock, flags);
+		dev_warn(hsotg->dev, "apple: not configured after %d restarts, waiting for a bus reset or a new pull-up\n",
+			 DWC2_APPLE_RETRY_LIMIT);
+		return;
+	}
+
+	/*
 	 * An address means the host is partway through and the descriptor
 	 * reads are still to come, so leave it alone and look again later.
 	 * Restarting here cost whole sessions that were about to configure.
@@ -4886,6 +4901,8 @@ static int dwc2_hsotg_pullup(struct usb_gadget *gadget, int is_on)
 		 * enumeration cannot complete.
 		 */
 		dwc2_set_bit(hsotg, GAHBCFG, GAHBCFG_GLBL_INTR_EN);
+		/* a pull-up asked for from outside starts the quick tries again */
+		dwc2_apple_restart(hsotg);
 	} else {
 		dwc2_hsotg_core_disconnect(hsotg);
 		dwc2_hsotg_disconnect(hsotg);
