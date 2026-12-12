@@ -154,6 +154,12 @@
 #define BMP380_REG_PRESS_XLSB		0x04
 
 #define BMP380_REG_CALIB_TEMP_START	0x31
+
+/* Apple BMP284 */
+#define BMP284_REG_ID			0x81
+#define BMP284_CHIP_ID			0x28
+#define BMP284_REG_CALIB_START		0x8C
+
 #define BMP380_CALIB_REG_COUNT		21
 
 #define BMP380_FILTER_MASK		GENMASK(3, 1)
@@ -531,6 +537,7 @@ extern const struct bmp280_chip_info bmp180_chip_info;
 extern const struct bmp280_chip_info bmp280_chip_info;
 extern const struct bmp280_chip_info bme280_chip_info;
 extern const struct bmp280_chip_info bmp380_chip_info;
+extern const struct bmp280_chip_info bmp284_chip_info;
 extern const struct bmp280_chip_info bmp580_chip_info;
 
 /* Regmap configurations */

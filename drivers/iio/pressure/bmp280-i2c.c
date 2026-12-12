@@ -31,6 +31,7 @@ static const struct of_device_id bmp280_of_i2c_match[] = {
 	{ .compatible = "bosch,bmp180", .data = &bmp180_chip_info },
 	{ .compatible = "bosch,bmp280", .data = &bmp280_chip_info },
 	{ .compatible = "bosch,bme280", .data = &bme280_chip_info },
+	{ .compatible = "bosch,bmp284", .data = &bmp284_chip_info },
 	{ .compatible = "bosch,bmp380", .data = &bmp380_chip_info },
 	{ .compatible = "bosch,bmp580", .data = &bmp580_chip_info },
 	{ }
@@ -42,6 +43,7 @@ static const struct i2c_device_id bmp280_i2c_id[] = {
 	{ .name = "bmp180", .driver_data = (kernel_ulong_t)&bmp180_chip_info },
 	{ .name = "bmp280", .driver_data = (kernel_ulong_t)&bmp280_chip_info },
 	{ .name = "bme280", .driver_data = (kernel_ulong_t)&bme280_chip_info },
+	{ .name = "bmp284", .driver_data = (kernel_ulong_t)&bmp284_chip_info },
 	{ .name = "bmp380", .driver_data = (kernel_ulong_t)&bmp380_chip_info },
 	{ .name = "bmp580", .driver_data = (kernel_ulong_t)&bmp580_chip_info },
 	{ }

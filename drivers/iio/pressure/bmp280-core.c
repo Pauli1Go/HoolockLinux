@@ -2008,6 +2008,169 @@ const struct bmp280_chip_info bmp380_chip_info = {
 };
 EXPORT_SYMBOL_NS(bmp380_chip_info, "IIO_BMP280");
 
+/*
+ * Apple's BMP284 (iPhone XS/XR, behind the AOP): BMP280 control and data
+ * registers, BMP380 calibration and compensation. The data registers keep the
+ * BMP280 addresses but hold 24-bit little endian values like the BMP380's.
+ * Layout from Apple's AOP firmware (BMP284.cpp).
+ */
+static int bmp284_read_adc(struct bmp280_data *data, unsigned int reg, u32 *adc)
+{
+	int ret;
+
+	ret = regmap_bulk_read(data->regmap, reg, data->buf, 3);
+	if (ret) {
+		dev_err(data->dev, "failed to read data registers\n");
+		return ret;
+	}
+
+	*adc = get_unaligned_le24(data->buf);
+	if (*adc == BMP380_TEMP_SKIPPED) {
+		dev_err(data->dev, "measurement skipped\n");
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int bmp284_read_temp(struct bmp280_data *data, s32 *comp_temp)
+{
+	u32 adc_temp;
+	int ret;
+
+	ret = bmp284_read_adc(data, BMP280_REG_TEMP_MSB, &adc_temp);
+	if (ret)
+		return ret;
+
+	*comp_temp = bmp380_compensate_temp(data, adc_temp);
+
+	return 0;
+}
+
+static int bmp284_read_press(struct bmp280_data *data, u32 *comp_press)
+{
+	u32 adc_temp, adc_press;
+	int ret;
+
+	ret = bmp284_read_adc(data, BMP280_REG_TEMP_MSB, &adc_temp);
+	if (ret)
+		return ret;
+
+	ret = bmp284_read_adc(data, BMP280_REG_PRESS_MSB, &adc_press);
+	if (ret)
+		return ret;
+
+	*comp_press = bmp380_compensate_press(data, adc_press,
+					      bmp380_calc_t_fine(data, adc_temp));
+
+	return 0;
+}
+
+static int bmp284_read_calib(struct bmp280_data *data)
+{
+	struct bmp380_calib *calib = &data->calib.bmp380;
+	u8 *buf = data->bmp380_cal_buf;
+	int ret;
+
+	ret = regmap_bulk_read(data->regmap, BMP284_REG_CALIB_START, buf,
+			       BMP380_CALIB_REG_COUNT);
+	if (ret) {
+		dev_err(data->dev, "failed to read calibration parameters\n");
+		return ret;
+	}
+
+	calib->T1 = get_unaligned_le16(&buf[BMP380_T1]);
+	calib->T2 = get_unaligned_le16(&buf[BMP380_T2]);
+	calib->T3 = buf[BMP380_T3];
+	calib->P1 = get_unaligned_le16(&buf[BMP380_P1]);
+	calib->P2 = get_unaligned_le16(&buf[BMP380_P2]);
+	calib->P3 = buf[BMP380_P3];
+	calib->P4 = buf[BMP380_P4];
+	calib->P5 = get_unaligned_le16(&buf[BMP380_P5]);
+	calib->P6 = get_unaligned_le16(&buf[BMP380_P6]);
+	calib->P7 = buf[BMP380_P7];
+	calib->P8 = buf[BMP380_P8];
+	calib->P9 = get_unaligned_le16(&buf[BMP380_P9]);
+	calib->P10 = buf[BMP380_P10];
+	calib->P11 = buf[BMP380_P11];
+
+	return 0;
+}
+
+static irqreturn_t bmp284_trigger_handler(int irq, void *p)
+{
+	struct iio_poll_func *pf = p;
+	struct iio_dev *indio_dev = pf->indio_dev;
+	struct bmp280_data *data = iio_priv(indio_dev);
+	u32 adc_temp, adc_press;
+	struct {
+		u32 comp_press;
+		s32 comp_temp;
+		aligned_s64 timestamp;
+	} buffer;
+	int ret;
+
+	guard(mutex)(&data->lock);
+
+	ret = regmap_bulk_read(data->regmap, BMP280_REG_PRESS_MSB,
+			       data->buf, BMP280_BURST_READ_BYTES);
+	if (ret) {
+		dev_err(data->dev, "failed to burst read sensor data\n");
+		goto out;
+	}
+
+	adc_press = get_unaligned_le24(&data->buf[0]);
+	adc_temp = get_unaligned_le24(&data->buf[3]);
+	buffer.comp_temp = bmp380_compensate_temp(data, adc_temp);
+	buffer.comp_press = bmp380_compensate_press(data, adc_press,
+					bmp380_calc_t_fine(data, adc_temp));
+
+	iio_push_to_buffers_with_ts(indio_dev, &buffer, sizeof(buffer),
+				    iio_get_time_ns(indio_dev));
+
+out:
+	iio_trigger_notify_done(indio_dev->trig);
+
+	return IRQ_HANDLED;
+}
+
+static const u8 bmp284_chip_ids[] = { BMP284_CHIP_ID };
+
+/* bmp280_chip_info with the BMP380 maths. No reset: the AOP driver never does one. */
+const struct bmp280_chip_info bmp284_chip_info = {
+	.id_reg = BMP284_REG_ID,
+	.chip_id = bmp284_chip_ids,
+	.num_chip_id = ARRAY_SIZE(bmp284_chip_ids),
+	.regmap_config = &bmp280_regmap_config,
+	.start_up_time_us = 2000,
+	.channels = bmp280_channels,
+	.num_channels = ARRAY_SIZE(bmp280_channels),
+	.avail_scan_masks = bmp280_avail_scan_masks,
+
+	.oversampling_temp_avail = bmp280_oversampling_avail,
+	.num_oversampling_temp_avail = ARRAY_SIZE(bmp280_oversampling_avail),
+	.oversampling_temp_default = BMP280_OSRS_TEMP_2X - 1,
+
+	.oversampling_press_avail = bmp280_oversampling_avail,
+	.num_oversampling_press_avail = ARRAY_SIZE(bmp280_oversampling_avail),
+	.oversampling_press_default = BMP280_OSRS_PRESS_16X - 1,
+
+	.temp_coeffs = bmp380_temp_coeffs,
+	.temp_coeffs_type = IIO_VAL_FRACTIONAL,
+	.press_coeffs = bmp380_press_coeffs,
+	.press_coeffs_type = IIO_VAL_FRACTIONAL,
+
+	.chip_config = bmp280_chip_config,
+	.read_temp = bmp284_read_temp,
+	.read_press = bmp284_read_press,
+	.read_calib = bmp284_read_calib,
+	.set_mode = bmp280_set_mode,
+	.wait_conv = bmp280_wait_conv,
+
+	.trigger_handler = bmp284_trigger_handler,
+};
+EXPORT_SYMBOL_NS(bmp284_chip_info, "IIO_BMP280");
+
 static int bmp580_soft_reset(struct bmp280_data *data)
 {
 	unsigned int reg;
