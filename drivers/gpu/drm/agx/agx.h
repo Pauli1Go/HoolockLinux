@@ -34,6 +34,8 @@
 #define AGX_VM_START		SZ_16K
 #define AGX_VM_END		0x8000000000ULL
 #define AGX_PAGE		SZ_16K
+#define AGX_RN_SETS		2
+#define AGX_RN_CMDS		8
 
 struct agx_vm;
 struct apple_rtkit;
@@ -61,23 +63,46 @@ struct agx_device {
 	struct agx_fwq { u32 info, ring, n; } cpq, taq, fragq;
 	u32 nr_cmds;
 	struct { u32 cmd, evc, useq, scratch; } slot[4];
-	/* Render: one job's commands and the buffer manager, see agx_fw_render(). */
+	/*
+	 * Render: AGX_RN_SETS jobs' commands, tiling buffers and buffer managers,
+	 * see agx_fw_render().
+	 */
 	struct {
-		bool inited;
-		u32 bmd, bms, init, barrier, ta, frag, scratch, tilemap, tpc, heapmeta,
-		    pre;
-		/* last stamp values, see agx_fw_render() */
-		u32 ta_stamp, frag_stamp;
+		/*
+		 * Command structures, used in turn: the firmware still has a
+		 * finished job's linked in its queue while a later one waits.
+		 */
+		struct agx_rn_cmd {
+			u32 ta, frag, scratch, init, barrier;
+		} cmd[AGX_RN_CMDS];
+		struct agx_rn_set {
+			bool inited;
+			u32 bmd, bms, tilemap, tpc, heapmeta, pre;
+			/* stamps: TA at +0, 3D at +0x40; their last values */
+			u32 stamps, ta_stamp, frag_stamp;
+			/* not queued yet, see agx_pending() */
+			bool pend_ta, pend_frag, pend_init;
+			struct agx_rn_cmd *pend_rc;
+		} set[AGX_RN_SETS];
+		u32 seq;	/* next command slot */
 	} rn;
 	bool wedged;
+	struct mutex q_lock;	/* the queues' rings and run messages */
 
-	/* One job runs at a time; its fence is signalled from agx_recv(). */
+	/*
+	 * Jobs in the firmware: one per render set, then the compute job. Their
+	 * fences are signalled from agx_recv().
+	 */
 	struct drm_gpu_scheduler sched;
 	spinlock_t fence_lock;
 	u64 fence_ctx, fence_seqno;
-	struct dma_fence *active;
-	u32 active_stamp, active_value;
-	u64 *ts_end;	/* the active job's end timestamp, written as it signals */
+	struct agx_flight {
+		struct dma_fence *fence;
+		u32 stamp, value;
+		u64 seq;
+		u64 *ts_end;	/* end timestamp, written as the fence signals */
+	} fl[AGX_RN_SETS + 1];
+	u64 *ts_next;	/* ts_end of the job agx_run_job() is starting */
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
@@ -93,6 +118,7 @@ int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r);
 void agx_fw_timeout(struct agx_device *agx);
+unsigned int agx_fw_credits(bool render);
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 

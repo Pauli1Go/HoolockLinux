@@ -9,8 +9,9 @@
  *    Sampler heaps are accepted and ignored. Timestamps are the CPU's
  *    ktime in ns as the job starts and as its fence signals.
  *  - Each compute or render command is one scheduler job. Every queue is an entity
- *    on the one scheduler, which runs one job at a time, so the commands
- *    of a submit run in order. In-syncs gate the first, out-syncs get the
+ *    on the one scheduler. A compute job runs alone; with agx.pipeline=2 two
+ *    renders are in the firmware at once, their TA and 3D jobs each in
+ *    order. In-syncs gate the first, out-syncs get the
  *    last one's fence.
  *
  * Copyright (c) 2026 kiki <kieran@lavato.net>
@@ -120,9 +121,9 @@ static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *f
 		.chip_id = 0x8020,
 		.num_dies = 1,
 		.num_clusters_total = 1,
-		.num_cores_per_cluster = 4,
+		.num_cores_per_cluster = 8,
 		.max_frequency_khz = 1098000,
-		.core_masks = { 0xf },
+		.core_masks = { 0xff },
 		.vm_start = AGX_VM_START,
 		.vm_end = AGX_VM_END,
 		.vm_kernel_min_size = AGX_PAGE,
@@ -608,7 +609,8 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			ret = -ENOMEM;
 			goto out_jobs;
 		}
-		ret = drm_sched_job_init(&jobs[i]->base, &q->entity, 1, q, file->client_id);
+		ret = drm_sched_job_init(&jobs[i]->base, &q->entity,
+					 agx_fw_credits(renders[i]), q, file->client_id);
 		if (ret) {
 			kfree(jobs[i]);
 			jobs[i] = NULL;
@@ -687,16 +689,10 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 
 	if (start)
 		WRITE_ONCE(*start, ktime_get_ns());
-	/* The previous job has signalled, so nothing reads ts_end now. */
-	spin_lock_irq(&agx->fence_lock);
-	agx->ts_end = agx_ts_ptr(&job->ts[1]);
-	spin_unlock_irq(&agx->fence_lock);
+	/* The job's flight record takes this over, see agx_fly(). */
+	agx->ts_next = agx_ts_ptr(&job->ts[1]);
 	fence = agx_vm_run(job->vm, job->stream, job->render);
-	if (IS_ERR(fence)) {
-		spin_lock_irq(&agx->fence_lock);
-		agx->ts_end = NULL;
-		spin_unlock_irq(&agx->fence_lock);
-	}
+	agx->ts_next = NULL;
 	return fence;
 }
 
@@ -838,7 +834,7 @@ static int agx_probe(struct platform_device *pdev)
 	ret = drm_sched_init(&agx->sched, &(struct drm_sched_init_args){
 		.ops = &agx_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
-		.credit_limit = 1,
+		.credit_limit = 2,
 		.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS),
 		.name = "agx",
 		.dev = dev,

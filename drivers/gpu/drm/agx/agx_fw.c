@@ -60,6 +60,25 @@ module_param(init_every, bool, 0644);
 static unsigned int rn_blocks = 64;
 module_param(rn_blocks, uint, 0444);
 
+/*
+ * Renders in the firmware at once. With 2 the next render's TA job runs
+ * while the previous one's 3D job does, and its 3D job finds its barrier
+ * already open. Compute jobs always run alone.
+ */
+static unsigned int pipeline = 1;
+module_param(pipeline, uint, 0644);
+
+/*
+ * The run message's last word, Asahi's is_new: 1 sets it on every kick, as
+ * this driver always did, 0 only on a queue's first.
+ */
+static unsigned int kick_new = 1;
+module_param(kick_new, uint, 0644);
+
+/* KTrace categories at boot, 0xff for all (the ring then wraps in milliseconds) */
+static unsigned int ktrace = 1;
+module_param(ktrace, uint, 0444);
+
 #define EP_MSGS			0x20
 #define EP_INTS			0x21
 #define MSG_INIT		(0x81ULL << 48)
@@ -106,8 +125,10 @@ static u32 agx_alloc(struct agx_device *agx, u32 n, u32 align)
 {
 	u32 o = ALIGN(agx->off, align);
 
-	if (WARN_ON(o + n > AGX_CHUNK_SIZE))
+	if (WARN_ON(o + n > AGX_CHUNK_SIZE)) {
+		agx->off = AGX_CHUNK_SIZE + 1;	/* see agx_render_init() */
 		return 0;
+	}
 	agx->off = o + n;
 	return o;
 }
@@ -337,7 +358,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * periodic entries overwrite a hang's trail in seconds. Drained in
 	 * agx_drain().
 	 */
-	put32(agx, C, 0x1);
+	put32(agx, C, ktrace);
 	/* The first power-up installs the job handlers only when set. */
 	put32(agx, C + 0xb1cc, 1);
 	/*
@@ -457,7 +478,7 @@ static void agx_kick(struct agx_device *agx, struct agx_fwq *q, u32 ch, u32 ev)
 	put64(agx, msg + 4, fw_va(q->info));
 	put32(agx, msg + 0xc, q->n % RING_SIZE);
 	put32(agx, msg + 0x10, ev);
-	put32(agx, msg + 0x14, 1);
+	put32(agx, msg + 0x14, kick_new || q->n <= 2);
 	put32(agx, st + 0x20, (w + 1) % RING_SIZE);
 	agx_doorbell(agx, ch);
 }
@@ -471,6 +492,25 @@ static const struct dma_fence_ops agx_fence_ops = {
 	.get_driver_name = agx_fence_name,
 	.get_timeline_name = agx_fence_name,
 };
+
+/* Scheduler credits of a job, of two. */
+unsigned int agx_fw_credits(bool render)
+{
+	return render && READ_ONCE(pipeline) >= 2 ? 1 : 2;
+}
+
+/* The job in flight record i is in the firmware; stamp reaching value ends it. */
+static void agx_fly(struct agx_device *agx, u32 i, struct dma_fence *fence, u32 stamp,
+		    u32 value)
+{
+	spin_lock_irq(&agx->fence_lock);
+	agx->fl[i].fence = dma_fence_get(fence);
+	agx->fl[i].stamp = stamp;
+	agx->fl[i].value = value;
+	agx->fl[i].ts_end = agx->ts_next;
+	agx->fl[i].seq = agx->fence_seqno;
+	spin_unlock_irq(&agx->fence_lock);
+}
 
 /*
  * A compute command in MMU context ctx that runs the CDM control stream at
@@ -546,11 +586,7 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
-	spin_lock_irq(&agx->fence_lock);
-	agx->active = dma_fence_get(fence);
-	agx->active_stamp = scratch + 0x10;
-	agx->active_value = DONE_STAMP;
-	spin_unlock_irq(&agx->fence_lock);
+	agx_fly(agx, AGX_RN_SETS, fence, scratch + 0x10, DONE_STAMP);
 
 	agx->nr_cmds++;
 	agx_push(agx, &agx->cpq, cmd);
@@ -560,9 +596,10 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 
 /*
  * Render: a TA (tiling) job on the TA queue, then a 3D (fragment) job on the
- * 3D queue, kicked by agx_complete() once the TA stamp lands. Both use one
- * buffer manager (the parameter manager's heap, outside the chunk) and one
- * tiling buffer set sized for the largest target, in the chunk, which every
+ * 3D queue behind a barrier on the TA's stamp. A render set is what one
+ * render owns until its 3D job ends: a buffer manager (its heap is outside
+ * the chunk) in the firmware slot of the set's number, and
+ * tiling buffers sized for the largest target, in the chunk, which every
  * context maps at AGX_CHUNK_GVA. Layouts: kext FUN_fffffff0084d22c8 (TA registers),
  * FUN_fffffff0084cd07c (3D registers), firmware FUN_00017018 (microsequence).
  */
@@ -606,24 +643,19 @@ static void rn_tiling(u32 w, u32 h, u32 uw, u32 uh, struct rn_tiling *t)
 	t->tpc_pages = DIV_ROUND_UP(0x80 * t->tpm * upt, SZ_4K);
 }
 
-static int agx_render_init(struct agx_device *agx)
+static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 {
 	struct rn_tiling t;
 	u32 bmd, bms, plist, blist, bctl, i;
 	dma_addr_t pages;
 
 	rn_tiling(RN_BUDGET_W, RN_BUDGET_H, 16, 16, &t);
-	agx->rn.ta = agx_alloc(agx, 0x900, 0x100);	/* cmd, evc +0x600, useq +0x700 */
-	agx->rn.frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
-	agx->rn.scratch = agx_alloc(agx, 0x100, 0x100);
-	agx->rn.init = agx_alloc(agx, 0x40, 0x40);
-	agx->rn.barrier = agx_alloc(agx, 0x40, 0x40);
-	agx->rn.tilemap = agx_alloc(agx, t.rgn_pages * SZ_4K, AGX_PAGE);
-	agx->rn.tpc = agx_alloc(agx, t.tpc_pages * SZ_4K, AGX_PAGE);
-	agx->rn.heapmeta = agx_alloc(agx, AGX_PAGE, AGX_PAGE);
-	agx->rn.pre = agx_alloc(agx, 3 * AGX_PAGE, AGX_PAGE);
-	bmd = agx->rn.bmd = agx_alloc(agx, 0x100, 0x100);
-	bms = agx->rn.bms = agx_alloc(agx, 0x100, 0x100);
+	rs->tilemap = agx_alloc(agx, t.rgn_pages * SZ_4K, AGX_PAGE);
+	rs->tpc = agx_alloc(agx, t.tpc_pages * SZ_4K, AGX_PAGE);
+	rs->heapmeta = agx_alloc(agx, AGX_PAGE, AGX_PAGE);
+	rs->pre = agx_alloc(agx, 3 * AGX_PAGE, AGX_PAGE);
+	bmd = rs->bmd = agx_alloc(agx, 0x100, 0x100);
+	bms = rs->bms = agx_alloc(agx, 0x100, 0x100);
 	plist = agx_alloc(agx, RN_MAX_BLOCKS * 32 * 4, AGX_PAGE);
 	blist = agx_alloc(agx, 0x20 * RN_MAX_BLOCKS, 0x100);
 	bctl = agx_alloc(agx, 0x40, 0x40);
@@ -675,6 +707,30 @@ static int agx_render_init(struct agx_device *agx)
 	return 0;
 }
 
+static int agx_render_init(struct agx_device *agx)
+{
+	int i, ret;
+
+	for (i = 0; i < AGX_RN_CMDS; i++) {
+		struct agx_rn_cmd *rc = &agx->rn.cmd[i];
+
+		rc->ta = agx_alloc(agx, 0x900, 0x100);	/* cmd, evc +0x600, useq +0x700 */
+		rc->frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
+		rc->scratch = agx_alloc(agx, 0x100, 0x100);
+		rc->init = agx_alloc(agx, 0x40, 0x40);
+		rc->barrier = agx_alloc(agx, 0x40, 0x40);
+	}
+	for (i = 0; i < AGX_RN_SETS; i++) {
+		agx->rn.set[i].stamps = agx_alloc(agx, 0x100, 0x100);
+		ret = agx_render_set_init(agx, &agx->rn.set[i]);
+		if (ret)
+			return ret;
+	}
+	dev_info(agx->dev, "chunk: %#x of %#x used\n", agx->off, AGX_CHUNK_SIZE);
+	return agx->off > AGX_CHUNK_SIZE ? -ENOMEM : 0;
+}
+
+
 int agx_fw_render_check(const struct drm_asahi_cmd_render *r)
 {
 	struct rn_tiling t, b;
@@ -704,17 +760,18 @@ static u32 rn_stats(struct agx_device *agx, u32 off)
 }
 
 /* TA command, 0x5e0, and its microsequence: StartTA, wait, FinalizeTA, end. */
-static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_render *r,
+static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
+		  struct agx_rn_cmd *rc, u32 ctx, const struct drm_asahi_cmd_render *r,
 		  const struct rn_tiling *t, u64 utile)
 {
-	u32 cmd = agx->rn.ta, evc = cmd + 0x600, useq = cmd + 0x700;
-	u32 sc = agx->rn.scratch, bmd = agx->rn.bmd, bms = agx->rn.bms;
-	u32 stats = rn_stats(agx, 0x170) + 4, fin = useq + 0x88, i;
+	u32 cmd = rc->ta, evc = cmd + 0x600, useq = cmd + 0x700;
+	u32 sc = rc->scratch, bmd = rs->bmd, bms = rs->bms;
+	u32 stats = rn_stats(agx, 0x170) + 4, fin = useq + 0x88, i, n = rs - agx->rn.set;
 	const u64 r64[] = {
-		0x200, 0x1e3ce5081e3ce508, gva(agx->rn.tilemap), gva(agx->rn.tpc), utile,
-		r->ppp_multisamplectl, gva(agx->rn.heapmeta),
-		gva(agx->rn.pre), gva(agx->rn.pre + AGX_PAGE), 1,
-		gva(agx->rn.pre + 2 * AGX_PAGE), r->vdm_ctrl_stream_base, 0,
+		0x200, 0x1e3ce5081e3ce508, gva(rs->tilemap), gva(rs->tpc), utile,
+		r->ppp_multisamplectl, gva(rs->heapmeta),
+		gva(rs->pre), gva(rs->pre + AGX_PAGE), 1,
+		gva(rs->pre + 2 * AGX_PAGE), r->vdm_ctrl_stream_base, 0,
 	};
 	const u32 r32[] = {
 		t->rgn_pages | 0x20000, 0x88, r->ppp_ctrl | 2,
@@ -734,16 +791,16 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put32(agx, cmd, 0);			/* TA */
 	put32(agx, cmd + 0xc, ctx);
 	put64(agx, cmd + 0x14, fw_va(evc));
-	put32(agx, cmd + 0x1c, 0);		/* buffer manager slot */
+	put32(agx, cmd + 0x1c, rs - agx->rn.set);	/* buffer manager slot */
 	put64(agx, cmd + 0x24, fw_va(bmd));
 	put64(agx, cmd + 0x2c, fw_va(bms));
 	put64(agx, evc, fw_va(sc + 8));
 	/* stamp record {target, ?, value, event}, retired by FUN_0000d704 */
-	put64(agx, cmd + 0x560, fw_va(sc));
-	put64(agx, cmd + 0x568, fw_va(sc));
-	put32(agx, cmd + 0x570, agx->rn.ta_stamp);
-	*(u8 *)(agx->buf + cmd + 0x574) = EV_TA;
-	put32(agx, cmd + 0x580, EV_TA);
+	put64(agx, cmd + 0x560, fw_va(rs->stamps));
+	put64(agx, cmd + 0x568, fw_va(rs->stamps));
+	put32(agx, cmd + 0x570, rs->ta_stamp);
+	*(u8 *)(agx->buf + cmd + 0x574) = (EV_TA + n);
+	put32(agx, cmd + 0x580, (EV_TA + n));
 
 	/* StartTA, 0x84 bytes */
 	put32(agx, useq, 0x22);
@@ -755,9 +812,10 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put64(agx, useq + 0x2c, fw_va(agx->taq.info));
 	put32(agx, useq + 0x34, ctx);
 	put32(agx, useq + 0x3c, ctx);
+	put32(agx, useq + 0x40, rs - agx->rn.set);	/* buffer manager slot */
 	put64(agx, useq + 0x54, fw_va(cmd + 0x488));
 	put64(agx, useq + 0x5c, fw_va(cmd + 0x58c));
-	put32(agx, useq + 0x6c, 4);
+	put32(agx, useq + 0x6c, EV_TA + n);
 	put64(agx, useq + 0x78, fw_va(sc + 0x20));	/* kick gate */
 	/* wait for the TA interrupt */
 	put32(agx, useq + 0x84, 0x40001);
@@ -769,7 +827,7 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put64(agx, fin + 0x1c, fw_va(agx->taq.info));
 	put32(agx, fin + 0x24, ctx);
 	put64(agx, fin + 0x2c, fw_va(cmd + 0x488));
-	put32(agx, fin + 0x38, 4);
+	put32(agx, fin + 0x38, EV_TA + n);
 	/*
 	 * The event control counter: FUN_0000d704 unlinks the event control
 	 * from the queue's list once it equals evc+0xc (1 after job start)
@@ -785,12 +843,13 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 }
 
 /* 3D command, 0x940: Start3D, wait, Finalize3D, end. */
-static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_render *r,
+static void rn_frag(struct agx_device *agx, struct agx_rn_set *rs,
+		    struct agx_rn_cmd *rc, u32 ctx, const struct drm_asahi_cmd_render *r,
 		    const struct rn_tiling *t, u64 utile)
 {
-	u32 cmd = agx->rn.frag, evc = cmd + 0xa00, useq = cmd + 0xb00;
-	u32 sc = agx->rn.scratch, bms = agx->rn.bms;
-	u32 stats = rn_stats(agx, 0x178) + 8, fin = useq + 0xa8, i;
+	u32 cmd = rc->frag, evc = cmd + 0xa00, useq = cmd + 0xb00;
+	u32 sc = rc->scratch, bms = rs->bms;
+	u32 stats = rn_stats(agx, 0x178) + 8, fin = useq + 0xa8, i, n = rs - agx->rn.set;
 	u32 tib = DIV_ROUND_UP(r->utile_width_px * r->utile_height_px * r->samples *
 			       r->sample_size_B, 2048);
 	const u64 r64[] = {
@@ -806,7 +865,7 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 		r->depth.comp_base, r->depth.comp_stride,
 		r->stencil.comp_base, r->stencil.comp_stride,
 		r->stencil.comp_base, r->stencil.comp_stride,
-		gva(agx->rn.tilemap), gva(agx->rn.heapmeta),
+		gva(rs->tilemap), gva(rs->heapmeta),
 		/* region headers in dwords, region size in pages */
 		t->rgn | (u64)t->rgn_pages << 32,
 		0x280 | (r->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES ? 0x10000 : 0), 0,
@@ -830,14 +889,14 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	put32(agx, cmd, 1);			/* 3D */
 	put32(agx, cmd + 0xc, ctx);
 	put64(agx, cmd + 0x20, fw_va(evc));
-	put64(agx, cmd + 0x28, fw_va(agx->rn.bmd));
+	put64(agx, cmd + 0x28, fw_va(rs->bmd));
 	put64(agx, cmd + 0x30, fw_va(bms));	/* scene, read on retire */
 	put64(agx, evc, fw_va(sc + 0x48));
-	put64(agx, cmd + 0x8c4, fw_va(sc + 0x40));
-	put64(agx, cmd + 0x8cc, fw_va(sc + 0x40));
-	put32(agx, cmd + 0x8d4, agx->rn.frag_stamp);
-	*(u8 *)(agx->buf + cmd + 0x8d8) = EV_3D;
-	put32(agx, cmd + 0x8e4, EV_3D);
+	put64(agx, cmd + 0x8c4, fw_va(rs->stamps + 0x40));
+	put64(agx, cmd + 0x8cc, fw_va(rs->stamps + 0x40));
+	put32(agx, cmd + 0x8d4, rs->frag_stamp);
+	*(u8 *)(agx->buf + cmd + 0x8d8) = (EV_3D + n);
+	put32(agx, cmd + 0x8e4, (EV_3D + n));
 
 	/* Start3D, 0xa4 bytes */
 	put32(agx, useq, 0x24);
@@ -852,15 +911,16 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	put64(agx, useq + 0x44, fw_va(cmd));
 	put32(agx, useq + 0x4c, ctx);
 	put32(agx, useq + 0x54, ctx);
+	put32(agx, useq + 0x58, rs - agx->rn.set);	/* buffer manager slot */
 	put64(agx, useq + 0x6c, fw_va(cmd + 0x770));
 	put64(agx, useq + 0x74, fw_va(cmd + 0x8f0));
-	put32(agx, useq + 0x90, EV_3D);
+	put32(agx, useq + 0x90, (EV_3D + n));
 	put64(agx, useq + 0x9c, fw_va(sc + 0x60));	/* kick gate */
 	/* wait for the 3D interrupt */
 	put32(agx, useq + 0xa4, 0x401);
 	/* Finalize3D, 0x7c bytes */
 	put32(agx, fin, 0x25);
-	put32(agx, fin + 0x4, EV_3D);
+	put32(agx, fin + 0x4, (EV_3D + n));
 	put64(agx, fin + 0xc, fw_va(sc + 0x48));	/* event control counter */
 	put32(agx, fin + 0x14, 1);
 	put64(agx, fin + 0x1c, fw_va(bms));
@@ -881,42 +941,90 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 }
 
 /*
+ * Push what the renders in flight still have to queue, the older render
+ * first. Two renders are never in the same stage: the sets' TA jobs would
+ * run at once on the two TA units, where a real page's job never ended, and
+ * the 3D jobs must stay in order. The firmware did not release two barriers
+ * in a row, so the other set is waited for here: a TA job goes in once the
+ * render before it has finished its own, the 3D job (behind the barrier on
+ * its TA job) once that render is done. Called with q_lock held, from
+ * agx_fw_render() and after every event.
+ */
+static void agx_pending(struct agx_device *agx)
+{
+	u32 k, first = agx->fl[0].seq > agx->fl[1].seq;
+
+	for (k = 0; k < AGX_RN_SETS; k++) {
+		u32 n = k ^ first;
+		struct agx_rn_set *rs = &agx->rn.set[n], *o = &agx->rn.set[n ^ 1];
+		bool older = READ_ONCE(agx->fl[n ^ 1].fence) && agx->fl[n ^ 1].seq < agx->fl[n].seq;
+
+		if (!READ_ONCE(agx->fl[n].fence))
+			rs->pend_ta = rs->pend_frag = false;
+		if (rs->pend_ta &&
+		    (!older || (!o->pend_ta && (s32)(get32(agx, o->stamps) - o->ta_stamp) >= 0))) {
+			rs->pend_ta = false;
+			if (rs->pend_init)
+				agx_push(agx, &agx->taq, rs->pend_rc->init);
+			agx_push(agx, &agx->taq, rs->pend_rc->ta);
+			agx_kick(agx, &agx->taq, CH_TA, EV_TA + n);
+		}
+		if (rs->pend_frag && !rs->pend_ta && !older) {
+			rs->pend_frag = false;
+			agx_push(agx, &agx->fragq, rs->pend_rc->barrier);
+			agx_push(agx, &agx->fragq, rs->pend_rc->frag);
+			agx_kick(agx, &agx->fragq, CH_3D, EV_3D + n);
+		}
+	}
+}
+
+/*
  * Queue the TA job behind an InitBuffer, and the 3D job behind a barrier on
  * the TA's stamp, which the firmware resolves itself.
  */
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r)
 {
+	struct agx_rn_set *rs;
+	struct agx_rn_cmd *rc;
 	struct dma_fence *fence;
 	struct rn_tiling t;
-	u32 sc = agx->rn.scratch, init = agx->rn.init, bar = agx->rn.barrier;
+	u32 sc, init, bar, n;
 	u64 utile = (r->utile_width_px / 16) << 12 | (r->utile_height_px / 16) << 14 |
 		    ilog2(r->samples);
 
 	if (agx->wedged)
 		return ERR_PTR(-EIO);
+	/* The scheduler's credits leave a set free, see agx_fw_credits(). */
+	for (n = 0; n < AGX_RN_SETS; n++)
+		if (!READ_ONCE(agx->fl[n].fence))
+			break;
+	if (WARN_ON(n == AGX_RN_SETS))
+		return ERR_PTR(-EBUSY);
+	mutex_lock(&agx->q_lock);
+	rs = &agx->rn.set[n];
+	rc = &agx->rn.cmd[agx->rn.seq++ % AGX_RN_CMDS];
+	sc = rc->scratch;
+	init = rc->init;
+	bar = rc->barrier;
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
-	if (!fence)
+	if (!fence) {
+		mutex_unlock(&agx->q_lock);
 		return ERR_PTR(-ENOMEM);
+	}
 
 	rn_tiling(r->width_px, r->height_px, r->utile_width_px, r->utile_height_px, &t);
-	agx->rn.ta_stamp += STAMP_STEP;
-	agx->rn.frag_stamp += STAMP_STEP;
-	/* everything but the stamps at +0 and +0x40, which only count up */
-	memset(agx->buf + sc + 8, 0, 0x38);
-	memset(agx->buf + sc + 0x48, 0, 0xb8);
+	rs->ta_stamp += STAMP_STEP;
+	rs->frag_stamp += STAMP_STEP;
+	memset(agx->buf + sc, 0, 0x100);
 	put64(agx, sc + 0x20, 1);
 	put64(agx, sc + 0x60, 1);
-	rn_ta(agx, ctx, r, &t, utile);
-	rn_frag(agx, ctx, r, &t, utile);
+	rn_ta(agx, rs, rc, ctx, r, &t, utile);
+	rn_frag(agx, rs, rc, ctx, r, &t, utile);
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
-	spin_lock_irq(&agx->fence_lock);
-	agx->active = dma_fence_get(fence);
-	agx->active_stamp = sc + 0x40;
-	agx->active_value = agx->rn.frag_stamp;
-	spin_unlock_irq(&agx->fence_lock);
+	agx_fly(agx, n, fence, rs->stamps + 0x40, rs->frag_stamp);
 
 	/*
 	 * InitBuffer {6, ctx, slot, start, flag, descriptor, stamp} before every
@@ -925,13 +1033,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	memset(agx->buf + init, 0, 0x40);
 	put32(agx, init, 6);
 	put32(agx, init + 4, ctx);
-	put64(agx, init + 0x14, fw_va(agx->rn.bmd));
-	put32(agx, init + 0x1c, agx->rn.ta_stamp);
-	if (init_every || !agx->rn.inited)
-		agx_push(agx, &agx->taq, init);
-	agx->rn.inited = true;
-	agx_push(agx, &agx->taq, agx->rn.ta);
-
+	put32(agx, init + 8, n);
+	put64(agx, init + 0x14, fw_va(rs->bmd));
+	put32(agx, init + 0x1c, rs->ta_stamp);
 	/*
 	 * Barrier {4, u64 stamp, target, event slot waited on, this queue's next
 	 * stamp, uuid, type}: the stamp's bits 14:8 pick the job slot on each
@@ -941,46 +1045,62 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	 */
 	memset(agx->buf + bar, 0, 0x40);
 	put32(agx, bar, 4);
-	put64(agx, bar + 0x4, fw_va(sc));
-	put32(agx, bar + 0xc, agx->rn.ta_stamp);
-	put32(agx, bar + 0x10, EV_TA);
-	put32(agx, bar + 0x14, agx->rn.frag_stamp);
+	put64(agx, bar + 0x4, fw_va(rs->stamps));
+	put32(agx, bar + 0xc, rs->ta_stamp);
+	put32(agx, bar + 0x10, EV_TA + n);
+	put32(agx, bar + 0x14, rs->frag_stamp);
 	put32(agx, bar + 0x1c, 1);
-	agx_push(agx, &agx->fragq, bar);
-	agx_push(agx, &agx->fragq, agx->rn.frag);
 
-	agx_kick(agx, &agx->taq, CH_TA, EV_TA);
-	agx_kick(agx, &agx->fragq, CH_3D, EV_3D);
-	return fence;
-}
-
-/* Signal the running job's fence if its stamp has landed. */
-static bool agx_complete(struct agx_device *agx)
-{
-	struct dma_fence *fence = NULL;
-	unsigned long flags;
-
-	spin_lock_irqsave(&agx->fence_lock, flags);
-	if (agx->active &&
-	    READ_ONCE(*(u32 *)(agx->buf + agx->active_stamp)) == agx->active_value) {
-		dma_rmb();
-		fence = agx->active;
-		agx->active = NULL;
-		if (agx->ts_end) {
-			WRITE_ONCE(*agx->ts_end, ktime_get_ns());
-			agx->ts_end = NULL;
-		}
-		dma_fence_signal_locked(fence);
-	}
-	spin_unlock_irqrestore(&agx->fence_lock, flags);
-	if (fence)
-		dma_fence_put(fence);
+	rs->pend_init = init_every || !rs->inited;
+	rs->inited = true;
+	rs->pend_rc = rc;
+	rs->pend_ta = rs->pend_frag = true;
+	agx_pending(agx);
+	mutex_unlock(&agx->q_lock);
 	return fence;
 }
 
 /*
- * The running job timed out. The firmware cannot be reset, so unless the
- * job finished unnoticed this fails it and every later one.
+ * Signal the fences of the jobs whose stamps have landed, the older render
+ * first.
+ */
+static bool agx_complete(struct agx_device *agx)
+{
+	struct dma_fence *done[AGX_RN_SETS + 1];
+	unsigned long flags;
+	u32 i, k, n = 0, first = 0;
+
+	spin_lock_irqsave(&agx->fence_lock, flags);
+	if (agx->fl[0].fence && agx->fl[1].fence && agx->fl[0].seq > agx->fl[1].seq)
+		first = 1;
+	for (k = 0; k <= AGX_RN_SETS; k++) {
+		struct agx_flight *f;
+		u32 v;
+
+		i = k < AGX_RN_SETS ? k ^ first : k;
+		f = &agx->fl[i];
+		if (!f->fence)
+			continue;
+		v = READ_ONCE(*(u32 *)(agx->buf + f->stamp));
+		if (i < AGX_RN_SETS ? (s32)(v - f->value) < 0 : v != f->value)
+			continue;
+		dma_rmb();
+		if (f->ts_end)
+			WRITE_ONCE(*f->ts_end, ktime_get_ns());
+		dma_fence_signal_locked(f->fence);
+		done[n++] = f->fence;
+		f->fence = NULL;
+		f->ts_end = NULL;
+	}
+	spin_unlock_irqrestore(&agx->fence_lock, flags);
+	for (i = 0; i < n; i++)
+		dma_fence_put(done[i]);
+	return n;
+}
+
+/*
+ * The oldest job timed out. The firmware cannot be reset, so unless a job
+ * finished unnoticed this fails every job in flight and every later one.
  */
 /*
  * The last firmware trace entries other than the power thread's, which
@@ -1017,6 +1137,7 @@ void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
 	u64 st;
+	u32 i;
 
 	if (agx_complete(agx)) {
 		dev_warn(agx->dev, "job finished without an event\n");
@@ -1027,25 +1148,26 @@ void agx_fw_timeout(struct agx_device *agx)
 		"job timed out, GPU wedged; MMU fault %#llx: VA %#llx ctx %llu requester %llu %s type %llu\n",
 		st, (st >> 24) & ~0x3fULL, (st >> 16) & 0x3f, (st >> 8) & 0xff,
 		st & BIT(4) ? "read" : "write", (st >> 1) & 7);
-	if (agx->active_stamp == agx->rn.scratch + 0x40 &&
-	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) != agx->rn.ta_stamp)
-		dev_err(agx->dev, "render stuck in its TA job\n");
-	dev_err(agx->dev, "stamps: ta %#x of %#x, 3d %#x of %#x\n",
-		get32(agx, agx->rn.scratch), agx->rn.ta_stamp,
-		get32(agx, agx->rn.scratch + 0x40), agx->rn.frag_stamp);
+	for (i = 0; i < AGX_RN_SETS; i++)
+		dev_err(agx->dev, "set %u: ta %#x of %#x, 3d %#x of %#x, in flight %d\n", i,
+			get32(agx, agx->rn.set[i].stamps), agx->rn.set[i].ta_stamp,
+			get32(agx, agx->rn.set[i].stamps + 0x40), agx->rn.set[i].frag_stamp,
+			!!agx->fl[i].fence);
 	agx_dump_trace(agx);
 	agx->wedged = true;
-	spin_lock_irq(&agx->fence_lock);
-	fence = agx->active;
-	agx->active = NULL;
-	agx->ts_end = NULL;
-	if (fence) {
-		dma_fence_set_error(fence, -ETIMEDOUT);
-		dma_fence_signal_locked(fence);
+	for (i = 0; i <= AGX_RN_SETS; i++) {
+		spin_lock_irq(&agx->fence_lock);
+		fence = agx->fl[i].fence;
+		agx->fl[i].fence = NULL;
+		agx->fl[i].ts_end = NULL;
+		if (fence) {
+			dma_fence_set_error(fence, -ETIMEDOUT);
+			dma_fence_signal_locked(fence);
+		}
+		spin_unlock_irq(&agx->fence_lock);
+		if (fence)
+			dma_fence_put(fence);
 	}
-	spin_unlock_irq(&agx->fence_lock);
-	if (fence)
-		dma_fence_put(fence);
 }
 
 static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -1101,6 +1223,9 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
 		agx_drain(agx);
 		agx_complete(agx);
+		mutex_lock(&agx->q_lock);
+		agx_pending(agx);
+		mutex_unlock(&agx->q_lock);
 	} else if (msg != MSG_CHECK)
 		dev_info(agx->dev, "ep %#x: %#018llx\n", ep, msg);
 }
@@ -1164,6 +1289,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	if (!init || !table || !buf)
 		return -ENOMEM;
 	agx->buf = buf;
+	mutex_init(&agx->q_lock);
 	agx_build(agx, init, table, table_pa);
 	ret = agx_vm_map_chunk(agx);
 	if (ret)
