@@ -31,8 +31,34 @@ static bool stop_before_init = true;
 module_param(stop_before_init, bool, 0644);
 
 static unsigned int max_pstate = 4;
-module_param(max_pstate, uint, 0444);
+static struct agx_device *pstate_agx;
+static u32 pstate_ha, pstate_hb;
+static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb);
+
+/* Runtime writes rewrite the firmware's limits (A12Z experiments, RUN503) */
+static int max_pstate_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret && pstate_agx)
+		agx_write_pstate(pstate_agx, pstate_ha, pstate_hb);
+	return ret;
+}
+
+static const struct kernel_param_ops max_pstate_ops = {
+	.set = max_pstate_set,
+	.get = param_get_uint,
+};
+module_param_cb(max_pstate, &max_pstate_ops, &max_pstate, 0644);
 MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
+
+/* Send InitBuffer before every TA job (0: only before the first) */
+static bool init_every = true;
+module_param(init_every, bool, 0644);
+
+/* Parameter heap size in 128K blocks */
+static unsigned int rn_blocks = 64;
+module_param(rn_blocks, uint, 0444);
 
 #define EP_MSGS			0x20
 #define EP_INTS			0x21
@@ -115,6 +141,27 @@ static u32 fw_off(u64 va)
  * Init block per FUN_00025954. Region layout follows m1n1's G13 InitData
  * where the G11 firmware matches it.
  */
+/*
+ * Power limits in pstate * 100, the controller's output scale and the highest
+ * pstate, see the comments in the hwdata setup below.
+ */
+static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb)
+{
+	static const u16 lim[] = {
+		0x6d4, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
+	};
+	static const u32 k[] = {
+		0, 0, 0x3f86bca2, 0x4006bca2, 0x404a1af3, 0x4086bca2, 0x40a86bca,
+	};
+	u32 top = clamp(max_pstate, 1U, 6U);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(lim); i++)
+		put32(agx, (lim[i] > 0x2000 ? agx->C : ha) + lim[i], top * 100);
+	put32(agx, ha + 0x7d4, k[top]);
+	put32(agx, hb + 0xa6c, top);
+}
+
 static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_t table_pa)
 {
 	static const u32 rings[NR_CHANNELS] = {
@@ -226,13 +273,15 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * the GPU at the top pstate even when idle.
 	 */
 	top = clamp(max_pstate, 1U, (u32)ARRAY_SIZE(mhz) - 1);
-	for (i = 0; i < ARRAY_SIZE(limits); i++)
-		put32(agx, (limits[i] > 0x2000 ? C : ha) + limits[i], top * 100);
+	(void)top;
+	(void)perf_k;
+	(void)limits;
 	for (i = 0; i < ARRAY_SIZE(perf); i++)
 		put32(agx, ha + perf[i].off, perf[i].val);
-	put32(agx, ha + 0x7d4, perf_k[top]);
-	/* Highest pstate; the DVFS loop in FUN_00020b44 walks down from it. */
-	put32(agx, hb + 0xa6c, top);
+	agx_write_pstate(agx, ha, hb);
+	pstate_ha = ha;
+	pstate_hb = hb;
+	pstate_agx = agx;
 	/* VA bases; power-up loads +0x18 into RGX 0x10000. */
 	put64(agx, hb, 0x1400000000);
 	put64(agx, hb + 8, 0xffc00000);
@@ -524,8 +573,9 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
  */
 #define RN_BUDGET_W	8192
 #define RN_BUDGET_H	4096
-#define RN_BLOCKS	64		/* parameter heap, 128K blocks */
-#define RN_MAX_BLOCKS	128
+#define RN_BLOCKS	clamp(rn_blocks, 16U, 512U)	/* parameter heap, 128K blocks */
+#define RN_MAX_BLOCKS	(2 * RN_BLOCKS)
+#define RN_ALLOC_BLOCKS	64		/* blocks per allocation, 8M */
 
 static u64 gva(u32 o)
 {
@@ -579,15 +629,21 @@ static int agx_render_init(struct agx_device *agx)
 	bctl = agx_alloc(agx, 0x40, 0x40);
 
 	/* 8M of heap is too much for the chunk; 1M ran out at 3000 draws */
-	if (!dmam_alloc_coherent(agx->dev, RN_BLOCKS * SZ_128K, &pages, GFP_KERNEL))
-		return -ENOMEM;
+	pages = 0;
 
 	/*
 	 * The firmware expands the block list into the page list: each 0x20
 	 * byte entry is eight 16K chunks of a 128K block, PA >> 12.
 	 */
-	for (i = 0; i < RN_BLOCKS * 8; i++)
-		put32(agx, blist + i * 4, pages / SZ_4K + i * 4);
+	for (i = 0; i < RN_BLOCKS * 8; i++) {
+		if (i % (RN_ALLOC_BLOCKS * 8) == 0 &&
+		    !dmam_alloc_coherent(agx->dev,
+					 min(RN_ALLOC_BLOCKS, RN_BLOCKS - i / 8) * SZ_128K,
+					 &pages, GFP_KERNEL))
+			return -ENOMEM;
+		put32(agx, blist + i * 4,
+		      pages / SZ_4K + (i % (RN_ALLOC_BLOCKS * 8)) * 4);
+	}
 	put32(agx, bctl, RN_BLOCKS);
 	put32(agx, bctl + 4, RN_BLOCKS);
 
@@ -871,7 +927,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	put32(agx, init + 4, ctx);
 	put64(agx, init + 0x14, fw_va(agx->rn.bmd));
 	put32(agx, init + 0x1c, agx->rn.ta_stamp);
-	agx_push(agx, &agx->taq, init);
+	if (init_every || !agx->rn.inited)
+		agx_push(agx, &agx->taq, init);
+	agx->rn.inited = true;
 	agx_push(agx, &agx->taq, agx->rn.ta);
 
 	/*

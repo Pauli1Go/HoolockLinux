@@ -63,6 +63,7 @@ struct agx_device {
 	struct { u32 cmd, evc, useq, scratch; } slot[4];
 	/* Render: one job's commands and the buffer manager, see agx_fw_render(). */
 	struct {
+		bool inited;
 		u32 bmd, bms, init, barrier, ta, frag, scratch, tilemap, tpc, heapmeta,
 		    pre;
 		/* last stamp values, see agx_fw_render() */
