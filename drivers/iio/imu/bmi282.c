@@ -9,6 +9,7 @@
  */
 #include <linux/bits.h>
 #include <linux/iio/iio.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/spi/spi.h>
 
@@ -29,6 +30,7 @@ struct bmi282_data {
 	struct spi_device *spi;
 	struct iio_mount_matrix orientation;
 	s16 last[8];	/* last good sample, by register */
+	unsigned long stamp[8];	/* and when it was read */
 	u8 have;
 };
 
@@ -79,20 +81,23 @@ static int bmi282_read_raw(struct iio_dev *indio_dev,
 		/*
 		 * The bus loses a transfer now and then. An error here reaches
 		 * iio-sensor-proxy as a missing axis and turns the screen, so
-		 * try again and then fall back on the last good sample.
+		 * try again and then fall back on the last good sample, if it
+		 * is recent: a bus that stays dead must still show as an error.
 		 */
 		i = (chan->address >> 1) & 7;
 		ret = spi_write_then_read(data->spi, &reg, 1, &raw, 2);
 		if (ret)
 			ret = spi_write_then_read(data->spi, &reg, 1, &raw, 2);
 		if (ret) {
-			if (!(READ_ONCE(data->have) & BIT(i)))
+			if (!(READ_ONCE(data->have) & BIT(i)) ||
+			    time_after(jiffies, READ_ONCE(data->stamp[i]) + 3 * HZ))
 				return ret;
 			*val = READ_ONCE(data->last[i]);
 			return IIO_VAL_INT;
 		}
 		*val = (s16)le16_to_cpu(raw);
 		WRITE_ONCE(data->last[i], *val);
+		WRITE_ONCE(data->stamp[i], jiffies);
 		data->have |= BIT(i);
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:

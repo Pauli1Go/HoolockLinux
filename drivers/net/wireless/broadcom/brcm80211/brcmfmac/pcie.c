@@ -5,6 +5,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/firmware.h>
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
@@ -2689,9 +2690,11 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	 * message the firmware goes silent without an acknowledge). So the
 	 * chip is reset for the time of the sleep, which is also its lowest
 	 * power state the host can reach, and resume goes through the full
-	 * remove and probe below, loading the firmware again.
+	 * remove and probe below, loading the firmware again. Only seen on the
+	 * A12Z iPads; Macs with the same chip keep the D3 handshake.
 	 */
-	if (devinfo->ci->chip == BRCM_CC_4378_CHIP_ID) {
+	if (devinfo->ci->chip == BRCM_CC_4378_CHIP_ID &&
+	    of_machine_is_compatible("apple,t8027")) {
 		brcmf_pcie_intr_disable(devinfo);
 		brcmf_pcie_reset_device(devinfo);
 		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
@@ -2772,6 +2775,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.suspend = brcmf_pcie_pm_enter_D3,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,
+	.thaw = brcmf_pcie_pm_leave_D3,
 	.restore = brcmf_pcie_pm_leave_D3,
 };
 

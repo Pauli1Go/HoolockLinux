@@ -13,6 +13,7 @@
 #include <linux/hex.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
+#include <linux/of.h>
 
 #define MAX_GPIO 64
 
@@ -91,7 +92,8 @@ static int macsmc_gpio_nr(smc_key key)
 /*
  * Lines MAX_GPIO and up are the lower case gpXX keys: A12Z iPads drive the
  * wifi REG_ON through 'gp10' (ADT /amfm function-reg_on), which is a second
- * PMU GPIO bank the SMC exposes under that prefix.
+ * PMU GPIO bank the SMC exposes under that prefix. Only offered on the A12Z
+ * (t8027); other machines keep the 64 gPXX lines.
  */
 static int macsmc_gpio_key(unsigned int offset)
 {
@@ -230,7 +232,7 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 			break;
 
 		gpio_nr = macsmc_gpio_nr(key);
-		if (gpio_nr < 0 || gpio_nr > MAX_GPIO) {
+		if (gpio_nr < 0 || gpio_nr >= MAX_GPIO) {
 			dev_err(smcgp->dev, "Bad GPIO key %p4ch\n", &key);
 			continue;
 		}
@@ -238,7 +240,7 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 		set_bit(gpio_nr, valid_mask);
 	}
 
-	for (i = 0; i < MAX_GPIO; i++) {
+	for (i = 0; ngpios > MAX_GPIO && i < MAX_GPIO; i++) {
 		struct apple_smc_key_info info;
 
 		if (!apple_smc_get_key_info(smcgp->smc, macsmc_gpio_key(MAX_GPIO + i), &info))
@@ -285,7 +287,8 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	smcgp->gc.get_direction = macsmc_gpio_get_direction;
 	smcgp->gc.init_valid_mask = macsmc_gpio_init_valid_mask;
 	smcgp->gc.can_sleep = true;
-	smcgp->gc.ngpio = 2 * MAX_GPIO;
+	smcgp->gc.ngpio = of_machine_is_compatible("apple,t8027") ?
+			  2 * MAX_GPIO : MAX_GPIO;
 	smcgp->gc.base = -1;
 	smcgp->gc.parent = &pdev->dev;
 

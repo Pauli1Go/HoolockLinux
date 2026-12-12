@@ -18,6 +18,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/math64.h>
 #include <linux/iio/iio.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -43,6 +44,7 @@ struct ct720_data {
 	struct mutex lock;
 	u16 ch[CT720_NUM_CH];
 	u8 gain;
+	u8 sample_gain;		/* the gain ch[] was measured with */
 	int scale_micro;
 };
 
@@ -99,6 +101,7 @@ static int ct720_update(struct ct720_data *data)
 
 		for (i = 0; i < CT720_NUM_CH; i++)
 			data->ch[i] = get_unaligned_le16(&buf[1 + 2 * i]);
+		data->sample_gain = data->gain;
 
 		if (data->ch[CT720_C] > 40000 && data->gain > 0)
 			ret = ct720_set_gain(data, data->gain > 2 ? data->gain - 2 : 0);
@@ -134,8 +137,10 @@ static int ct720_read_raw(struct iio_dev *indio_dev,
 	mutex_lock(&data->lock);
 	ret = ct720_update(data);
 	if (chan->type == IIO_LIGHT)
-		*val = (data->ch[CT720_C] << (CT720_GAIN_MAX - data->gain)) *
-		       256 / CT720_CYCLES;
+		/* at most 65535 << 19 / 35, which fits an int; the product does not */
+		*val = div_u64((u64)data->ch[CT720_C] <<
+			       (CT720_GAIN_MAX - data->sample_gain + 8),
+			       CT720_CYCLES);
 	else
 		*val = data->ch[chan->address];
 	mutex_unlock(&data->lock);
@@ -195,6 +200,7 @@ static int ct720_probe(struct i2c_client *client)
 	mutex_init(&data->lock);
 	/* a guess, to be replaced by a measured value */
 	data->scale_micro = 2000;
+	data->sample_gain = 6;
 
 	ret = i2c_smbus_write_byte_data(client, CT720_REG_CFG, 0);
 	if (!ret)

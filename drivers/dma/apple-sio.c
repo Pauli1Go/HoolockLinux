@@ -278,9 +278,9 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 		return NULL;
 	}
 
-	/* RUN522: who still holds descriptors when a stream starts? */
+	/* who still holds descriptors when a stream starts? */
 	if (used)
-		dev_warn_ratelimited(siochan->host->dev,
+		dev_dbg(siochan->host->dev,
 			"chan %d: prep of %d periods with %d descriptors in use; current tx %p terminated %d inflight %d, work %s\n",
 			siochan->no, nperiods, used, siochan->current_tx,
 			siochan->current_tx ? siochan->current_tx->terminated : -1,

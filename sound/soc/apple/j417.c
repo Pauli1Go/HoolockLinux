@@ -29,21 +29,32 @@
 #include <sound/soc.h>
 
 /*
- * Bring-up knobs, read when the card is bound: change them in
- * /sys/module/snd_soc_j417/parameters and rebind the driver. Never change
- * MCA's registers under a running stream, that hangs the SoC.
- * The ADT's audio-data for the amps has a sync count of 1, which iOS turns
- * into a frame pulse one BCLK long: DSP A or B here.
+ * The amps run without any speaker protection: no limiter, no thermal or
+ * excursion model, no use of their voltage and current sense feedback, and
+ * no crossover between tweeter and woofer. iPadOS protects the speakers in
+ * software. Until Linux does too, the card only binds when asked for.
+ */
+static bool unsafe_speakers;
+module_param(unsafe_speakers, bool, 0444);
+MODULE_PARM_DESC(unsafe_speakers,
+		 "Bind the speaker card although there is no speaker protection (can damage the speakers)");
+
+/*
+ * Bring-up knobs, read when the card is bound and by hw_params: set them on
+ * the kernel command line or with modprobe. They are read-only at runtime,
+ * since MCA's registers must never change under a running stream (that hangs
+ * the SoC). The ADT's audio-data for the amps has a sync count of 1, which
+ * iOS turns into a frame pulse one BCLK long: DSP A or B here.
  */
 /* 0 I2S (default), 1 left justified, 2 DSP A, 3 DSP B (one BCLK frame pulse) */
 static unsigned int fmt;
-module_param(fmt, uint, 0644);
+module_param(fmt, uint, 0444);
 static bool bclk_nb;
-module_param(bclk_nb, bool, 0644);
+module_param(bclk_nb, bool, 0444);
 static unsigned int slots = 16;
-module_param(slots, uint, 0644);
+module_param(slots, uint, 0444);
 static unsigned int slot_width = 16;
-module_param(slot_width, uint, 0644);
+module_param(slot_width, uint, 0444);
 /*
  * Capture, for looking at what the amps send back (their sense channels, or
  * the playback data looped through an amp's TX source): which port's data-in
@@ -51,19 +62,35 @@ module_param(slot_width, uint, 0644);
  */
 /* the one sample rate offered; 0 offers whatever MCA can do */
 static unsigned int rate = 48000;
-module_param(rate, uint, 0644);
+module_param(rate, uint, 0444);
 static unsigned int capport = 1;
-module_param(capport, uint, 0644);
+module_param(capport, uint, 0444);
 static unsigned int rxslot;
-module_param(rxslot, uint, 0644);
+module_param(rxslot, uint, 0444);
 /*
- * RUN530: playback channels offered, in slots 0..chans-1. Four: left and
- * right for the woofers (slots 0, 1) and for the tweeters (slots 2, 3), so
- * userspace can run a crossover; the amps' "ASP RX Slot" controls pick.
- * MCA's DMA adapter takes at most four.
+ * Playback channels offered, in slots 0..chans-1. Four: left and right for
+ * the woofers (slots 0, 1) and for the tweeters (slots 2, 3), so userspace
+ * can run a crossover; the amps' "ASP RX Slot" controls pick. MCA's DMA
+ * adapter takes at most four.
  */
 static unsigned int chans = 4;
-module_param(chans, uint, 0644);
+module_param(chans, uint, 0444);
+
+/*
+ * Channel maps, so the four channel stream is not taken for surround 4.0
+ * with rear speakers: the woofers are front left and right, the tweeter
+ * channels have no standard position and are left unknown, so a channel
+ * mixer does not upmix into them.
+ */
+static const struct snd_pcm_chmap_elem j417_chmaps[] = {
+	{ .channels = 1, .map = { SNDRV_CHMAP_MONO } },
+	{ .channels = 2, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR } },
+	{ .channels = 3, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+				  SNDRV_CHMAP_UNKNOWN } },
+	{ .channels = 4, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+				  SNDRV_CHMAP_UNKNOWN, SNDRV_CHMAP_UNKNOWN } },
+	{ }
+};
 
 static unsigned int j417_dai_fmt(void)
 {
@@ -158,6 +185,20 @@ static struct snd_soc_dai_link j417_links[] = {
 	},
 };
 
+/* The front end's PCM exists only once every link is set up. */
+static int j417_late_probe(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(card, rtd) {
+		if (rtd->dai_link != &j417_links[0] || !rtd->pcm)
+			continue;
+		return snd_pcm_add_chmap_ctls(rtd->pcm, SNDRV_PCM_STREAM_PLAYBACK,
+					      j417_chmaps, chans, 0, NULL);
+	}
+	return 0;
+}
+
 static struct snd_soc_dapm_route j417_routes[] = {
 	{ "I2S1 TX", NULL, "PCM1 TX" },
 	{ "I2S2 TX", NULL, "PCM1 TX" },
@@ -247,16 +288,21 @@ static int j417_probe(struct platform_device *pdev)
 	struct dma_chan *chan;
 	int i, ret;
 
+	if (!unsafe_speakers) {
+		dev_warn(dev, "speakers not enabled: there is no speaker protection (no limiter, no V/I sense feedback, no crossover), so full scale audio can damage them; boot with snd_soc_j417.unsafe_speakers=1 to enable them anyway\n");
+		return -ENODEV;
+	}
+
+	/* the knobs are read-only from here on: keep them in range */
+	chans = clamp(chans, 1U, 4U);
+	if (!slots || slots > 32)
+		slots = 16;
+	if (rxslot >= slots)
+		rxslot = 0;
+
 	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
 	if (!card)
 		return -ENOMEM;
-
-	ret = j417_parse_amps(dev, "apple,port1-amps", &j417_links[1]);
-	if (ret)
-		return ret;
-	ret = j417_parse_amps(dev, "apple,port2-amps", &j417_links[2]);
-	if (ret)
-		return ret;
 
 	mca = of_parse_phandle(dev->of_node, "apple,mca", 0);
 	if (!mca)
@@ -272,6 +318,14 @@ static int j417_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(chan), "no SIO DMA yet\n");
 	}
 	dma_release_channel(chan);
+
+	/* after the wait, so a deferral does not take the amps' nodes again */
+	ret = j417_parse_amps(dev, "apple,port1-amps", &j417_links[1]);
+	if (ret)
+		return ret;
+	ret = j417_parse_amps(dev, "apple,port2-amps", &j417_links[2]);
+	if (ret)
+		return ret;
 
 	/* The node reference is kept for the card's lifetime. */
 	fe_cpus[0].of_node = mca;
@@ -291,6 +345,7 @@ static int j417_probe(struct platform_device *pdev)
 	card->owner = THIS_MODULE;
 	card->dai_link = j417_links;
 	card->num_links = ARRAY_SIZE(j417_links);
+	card->late_probe = j417_late_probe;
 	ret = j417_parse_boost(dev, card);
 	if (ret)
 		return ret;

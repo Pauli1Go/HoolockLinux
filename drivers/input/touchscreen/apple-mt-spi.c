@@ -166,6 +166,7 @@ struct apple_mt {
 	bool z2_ready;
 	int z2_parity;
 	unsigned int z2_bad;
+	unsigned int z2_fail;	/* interrupts in a row without a good frame */
 	s16 sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y;
 	bool surface_valid;
 	u8 *ztx;
@@ -667,7 +668,7 @@ static int hidspi_xfer(struct apple_mt *mt)
 		static int dumps = 4;
 
 		dev_warn_ratelimited(mt->dev, "bad packet crc\n");
-		/* RUN486: the J417 firmware's packet layout is unknown yet */
+		/* dump the first few, for devices whose packet layout is unknown */
 		if (dumps > 0) {
 			dumps--;
 			print_hex_dump_debug("mt-pkt: ", DUMP_PREFIX_OFFSET,
@@ -759,6 +760,18 @@ static irqreturn_t apple_mt_irq(int irq, void *data)
 
 		if (ret)
 			dev_warn_ratelimited(mt->dev, "z2 read: %d\n", ret);
+		/*
+		 * A frame that cannot be read keeps the level interrupt asserted
+		 * and this thread would run back to back. After a run of such
+		 * reads, poll slowly until the chip delivers a good frame again.
+		 */
+		if (valid) {
+			mt->z2_fail = 0;
+		} else if (++mt->z2_fail >= 32) {
+			if (mt->z2_fail == 32)
+				dev_warn(mt->dev, "z2: no good frame in 32 interrupts, slowing down\n");
+			msleep(50);
+		}
 		return IRQ_HANDLED;
 	}
 
@@ -882,7 +895,7 @@ static int z2_device_info(struct apple_mt *mt)
 		return ret;
 	if (mt->zrx[0] != Z2_CMD_DEVICE_INFO || !z2_sum_ok(mt->zrx, Z2_CMD_SIZE))
 		return -EPROTO;
-	dev_info(mt->dev, "z2 device info: platform %u interface %u max packet %u\n",
+	dev_dbg(mt->dev, "z2 device info: platform %u interface %u max packet %u\n",
 		 mt->zrx[1], mt->zrx[2], get_unaligned_le16(mt->zrx + 3));
 	return 0;
 }
@@ -983,7 +996,7 @@ static int z2_surface(struct apple_mt *mt)
 	    mt->sensor_max_y <= mt->sensor_min_y)
 		return -EPROTO;
 	mt->surface_valid = true;
-	dev_info(mt->dev, "z2 surface %ux%u, x %d..%d, y %d..%d\n",
+	dev_dbg(mt->dev, "z2 surface %ux%u, x %d..%d, y %d..%d\n",
 		 get_unaligned_le32(d), get_unaligned_le32(d + 4),
 		 mt->sensor_min_x, mt->sensor_max_x,
 		 mt->sensor_min_y, mt->sensor_max_y);
@@ -1079,7 +1092,7 @@ static void z2_touches(struct apple_mt *mt, const u8 *msg, size_t len)
 						c[1] == MT_TOUCH_MOVED))
 			continue;
 		/*
-		 * J417 (RUN486 corner test): the sensor's x runs along the
+		 * J417 (measured at the corners): the sensor's x runs along the
 		 * panel's short side, the framebuffer is 2388x1668 landscape.
 		 * Screen X = max_x - sensor y, screen Y = max_y - sensor x.
 		 */
@@ -1190,6 +1203,7 @@ static int z2_pending(struct apple_mt *mt)
 /*
  * A finger on the glass while the chip starts queues a frame. Left there, the
  * chip never raises its interrupt again, so fetch what comes for @ms.
+ * Returns the number of good frames fetched, or a negative error.
  */
 static int z2_drain(struct apple_mt *mt, unsigned int ms)
 {
@@ -1204,7 +1218,8 @@ static int z2_drain(struct apple_mt *mt, unsigned int ms)
 			return ret;
 		for (i = 0; ret > 0 && i < 4; i++) {
 			ret = z2_read_packet(mt, &valid);
-			if (ret)
+			/* a garbled length is one bad frame, not a dead chip */
+			if (ret && ret != -EMSGSIZE)
 				return ret;
 			if (valid) {
 				n++;
@@ -1217,7 +1232,7 @@ static int z2_drain(struct apple_mt *mt, unsigned int ms)
 	} while (time_before(jiffies, end));
 	if (n)
 		dev_dbg(mt->dev, "z2 fetched %u frames while starting\n", n);
-	return 0;
+	return n;
 }
 
 /* The J172 sequence after the firmware is up: info, first frame, reports. */
@@ -1232,11 +1247,12 @@ static int z2_init(struct apple_mt *mt)
 
 	mt->z2_parity = 0;
 	mt->z2_bad = 0;
+	mt->z2_fail = 0;
 	mt->surface_valid = false;
 
 	/*
 	 * The firmware's SPI config says CPOL=1/CPHA=1, but in mode 3 the chip
-	 * never answered device info (RUN486); mode 0 works at once.
+	 * never answered device info; mode 0 works at once.
 	 */
 	ret = z2_spi_setup(mt, SPI_MODE_0);
 	if (ret)
@@ -1269,7 +1285,7 @@ static int z2_init(struct apple_mt *mt)
 		z2_read_report(mt, 0x73, len);
 
 	ret = z2_drain(mt, 2260);
-	if (ret)
+	if (ret < 0)
 		return ret;
 
 	ret = z2_cmd(mt, Z2_CMD_WAKE, 0, "wake2", true);
@@ -1286,18 +1302,30 @@ static int z2_init(struct apple_mt *mt)
 	if (!z2_report_info(mt, 0xaf, &st, &len))
 		dev_dbg(mt->dev, "z2 report enable state %u (2 = on)\n", st);
 
-	ret = z2_drain(mt, 0);
-	if (!ret)
+	/*
+	 * With a finger on the glass the chip keeps queueing frames, so data
+	 * waiting here is only a problem if it cannot be read: a good frame
+	 * shows the chip is streaming, and the interrupt takes over.
+	 */
+	for (i = 0; i < 20; i++) {
+		int fetched = z2_drain(mt, 0);
+
+		if (fetched < 0)
+			return fetched;
 		ret = z2_pending(mt);
+		if (ret <= 0 || fetched)
+			break;
+		msleep(10);
+	}
 	if (ret < 0)
 		return ret;
-	if (ret) {
+	if (ret && i == 20) {
 		dev_warn(mt->dev, "z2 frame of %d bytes stuck, starting again\n", ret);
 		return -EAGAIN;
 	}
 
 	mt->z2_ready = true;
-	dev_info(mt->dev, "z2 runtime up\n");
+	dev_dbg(mt->dev, "z2 runtime up\n");
 	return 0;
 }
 
@@ -1333,10 +1361,34 @@ static int apple_mt_input(struct apple_mt *mt)
 	return input_register_device(input);
 }
 
+/*
+ * The bootloader's SPI settings, as probe first sets them: "CS Delay" in the
+ * firmware's SPI config, 200000 ns. z2_init() changes them for the runtime.
+ */
+static int apple_mt_spi_boot(struct spi_device *spi)
+{
+	spi->mode = SPI_MODE_0;
+	spi->bits_per_word = 8;
+	spi->cs_setup.value = 200;
+	spi->cs_setup.unit = SPI_DELAY_UNIT_USECS;
+	spi->cs_hold.value = 0;
+	spi->cs_hold.unit = SPI_DELAY_UNIT_USECS;
+	spi->cs_inactive.value = 0;
+	spi->cs_inactive.unit = SPI_DELAY_UNIT_USECS;
+	return spi_setup(spi);
+}
+
 /* Power on, release reset and replay the boot script: 2.6 s. */
 static int apple_mt_start_once(struct apple_mt *mt, const struct firmware *fw)
 {
 	int ret;
+
+	/* a restart after z2_init() must not boot with the runtime's timing */
+	if (mt->z2) {
+		ret = apple_mt_spi_boot(mt->spi);
+		if (ret)
+			return ret;
+	}
 
 	ret = apple_mt_power_on(mt);
 	if (ret)
@@ -1529,9 +1581,14 @@ static int apple_mt_probe(struct spi_device *spi)
 		if (!pdev)
 			return -EPROBE_DEFER;
 		mt->smc = platform_get_drvdata(pdev);
-		put_device(&pdev->dev);
-		if (!mt->smc)
+		if (!mt->smc) {
+			put_device(&pdev->dev);
 			return -EPROBE_DEFER;
+		}
+		/* unbind before the SMC goes, suspend before and resume after it */
+		if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+			dev_warn(dev, "no device link to the SMC\n");
+		put_device(&pdev->dev);
 		if (of_property_read_string(dev->of_node, "apple,smc-ldo-key", &ldo) ||
 		    of_property_read_string(dev->of_node, "apple,smc-ana-key", &ana) ||
 		    strlen(ldo) != 4 || strlen(ana) != 4)
@@ -1567,7 +1624,10 @@ start:
 	if (ret)
 		return dev_err_probe(dev, ret, "bring-up failed\n");
 
-	/* Undone in reverse: interrupt, work, input, then power. */
+	/*
+	 * Undone in reverse: work, interrupt, input, then power. The work goes
+	 * first, so a resume still running cannot enable a freed interrupt.
+	 */
 	ret = devm_add_action_or_reset(dev, apple_mt_stop, mt);
 	if (ret)
 		return ret;
@@ -1576,14 +1636,20 @@ start:
 	if (ret)
 		return ret;
 
+	ret = devm_request_threaded_irq(dev, spi->irq, NULL, apple_mt_irq,
+					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					"apple-mt", mt);
+	if (ret)
+		return ret;
+
 	ret = devm_add_action_or_reset(dev, apple_mt_cancel, &mt->resume_work);
 	if (ret)
 		return ret;
 
 	mt->running = true;
+	enable_irq(spi->irq);
 
-	return devm_request_threaded_irq(dev, spi->irq, NULL, apple_mt_irq,
-					 IRQF_ONESHOT, "apple-mt", mt);
+	return 0;
 }
 
 static const struct of_device_id apple_mt_of_match[] = {

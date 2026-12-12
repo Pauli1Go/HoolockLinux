@@ -683,9 +683,10 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
 	case SND_SOC_DAIFMT_NB_IF:
 	case SND_SOC_DAIFMT_IB_IF:
-		/* the pulse's polarity is fixed, take only the bit clock edge */
-		if (!cl->fsync_pulse)
-			fpol_inv ^= 1;
+		/* the pulse's polarity is fixed: no frame inversion */
+		if (cl->fsync_pulse)
+			goto err;
+		fpol_inv ^= 1;
 		break;
 	}
 
@@ -1067,8 +1068,15 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		  SNDRV_PCM_INFO_INTERLEAVED;
 	hw.periods_min = 2;
-	/* apple-sio: one descriptor per period, 64 for all channels; the external display's audio needs some */
-	hw.periods_max = 32;
+	/*
+	 * apple-sio (t8020 MCA): one descriptor per period, 64 for all
+	 * channels; the external display's audio needs some. ADMAC on later
+	 * SoCs has no such limit.
+	 */
+	if (of_device_is_compatible(component->dev->of_node, "apple,t8020-mca"))
+		hw.periods_max = 32;
+	else
+		hw.periods_max = UINT_MAX;
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	hw.buffer_bytes_max = SIZE_MAX;
