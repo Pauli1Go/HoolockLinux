@@ -147,6 +147,7 @@ static int __init apple_cpuidle_init(void)
 		return 0;
 
 	if (!(of_machine_is_compatible("apple,t8020") ||
+	      of_machine_is_compatible("apple,t8027") ||
 	      of_machine_is_compatible("apple,t8103") ||
 	      of_machine_is_compatible("apple,t8112") ||
 	      of_machine_is_compatible("apple,t8122") ||
