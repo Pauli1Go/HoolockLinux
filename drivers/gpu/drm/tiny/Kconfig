@@ -1,5 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config DRM_APPLE_DISPEXT
+	tristate "Apple A12Z external display (DisplayPort over USB-C)"
+	depends on DRM && OF && SND
+	depends on ARCH_APPLE || COMPILE_TEST
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	select IOMMU_IO_PGTABLE_DART
+	select SND_PCM
+	select SND_DMAENGINE_PCM
+	help
+	  External display of the Apple A12Z (iPad Pro 2020): second display
+	  pipe, its DART, the DisplayPort transmitter and PHY behind the USB-C
+	  port, with audio.
+
 config DRM_APPLE_H11P
 	tristate "Apple H11P display pipe"
 	depends on DRM && OF
