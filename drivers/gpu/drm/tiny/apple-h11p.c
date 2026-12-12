@@ -15,12 +15,17 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/delay.h>
+#include <linux/backlight.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 
@@ -85,6 +90,32 @@
 #define IRQ_ENABLE		0x4581c
 #define IRQ_VBLANK		BIT(20)
 
+/*
+ * The timing generator already runs the panel's 120 Hz timing: a frame is two
+ * active subframes of 924 lines plus this many idle ones, which stretch the
+ * vertical blank. iBoot writes 2 here (60 Hz) on the iPad Pro; 0 is 120 Hz,
+ * 3 is 48 Hz. Bits 31:16 are status. Takes effect at the next frame, no
+ * commit needed (measured on J417).
+ */
+#define VFTG_IDLE_SUBFRAMES	0x48050
+
+/*
+ * Per plane color stages, from AppleMobileDispH11G (UPBlock_GenPipe_v2). The
+ * word at 0xe0 holds one bypass bit per stage and bit 0 for all of them; iBoot
+ * leaves 1. The degamma stage has three tables, one per channel, of 514
+ * entries: 513 evenly over 0..1 and one at 1.125, values with 24 fraction
+ * bits.
+ */
+#define GP_COLOR_BYPASS		(GP_BASE + 0x0e0)
+#define GP_BYPASS_ALL		BIT(0)
+#define GP_BYPASS_CSC		BIT(4)
+#define GP_BYPASS_DEGAMMA	BIT(8)
+#define GP_BYPASS_MATRIX	BIT(12)
+#define GP_BYPASS_REGAMMA	BIT(16)
+#define GP_DEGAMMA		(GP_BASE + 0x2000)
+#define GP_DEGAMMA_STEP		0x808
+#define GP_DEGAMMA_ENTRIES	514
+
 #define WPC_MATRIX		0x7801c
 #define WPC_LATCH		0x7804c
 
@@ -114,7 +145,50 @@ struct apple_h11p {
 	u32 live_surface;
 	u32 live_stride;
 	u32 live_format;
+	/* frames per second the pipe really runs at, measured at probe */
+	u32 refresh;
+	/* a flip's event, held back for flip_delay frame interrupts */
+	struct drm_pending_vblank_event *held_event;
+	unsigned int held_count;
+	/* a flip waiting for the frame interrupt, under event_lock */
+	bool has_degamma;
+	/* optional: switched with the pipe, so a blanked screen is dark */
+	struct backlight_device *backlight;
+	bool flip_pending;
+	u32 next_surface;
+	u32 next_stride;
+	u32 next_format;
 };
+
+/*
+ * How many frame interrupts after a flip its event goes out. 1 is the next
+ * one. If the commit only takes effect a frame later than that, the
+ * compositor gets the old buffer back while it is still on screen and draws
+ * into it, which shows as tearing; 2 covers that.
+ */
+static unsigned int flip_delay = 1;
+module_param(flip_delay, uint, 0644);
+
+/*
+ * The pipe takes a new surface address the moment it is committed, not at
+ * the next frame, so a flip written in the middle of a frame tears. With this
+ * set the registers are only written from the frame interrupt.
+ */
+static bool flip_in_irq = true;
+module_param(flip_in_irq, bool, 0644);
+
+static void apple_h11p_write_flip(struct apple_h11p *h11p, u32 surface,
+				  u32 stride, u32 format)
+{
+	writel(surface, h11p->write + GP_SURFACE);
+	writel(stride, h11p->write + GP_STRIDE);
+	writel(format, h11p->write + GP_FORMAT);
+	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
+
+	h11p->live_surface = surface;
+	h11p->live_stride = stride;
+	h11p->live_format = format;
+}
 
 static struct apple_h11p *to_h11p(struct drm_device *drm)
 {
@@ -177,14 +251,7 @@ static void apple_h11p_flip(struct apple_h11p *h11p, struct drm_plane_state *sta
 	 * No end address. iBoot leaves 0x50040 reading zero and its own
 	 * scanout works, so this does not write one either.
 	 */
-	writel(lower_32_bits(addr), h11p->write + GP_SURFACE);
-	writel(stride, h11p->write + GP_STRIDE);
-	writel(format, h11p->write + GP_FORMAT);
-	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
-
-	h11p->live_surface = lower_32_bits(addr);
-	h11p->live_stride = stride;
-	h11p->live_format = format;
+	apple_h11p_write_flip(h11p, lower_32_bits(addr), stride, format);
 
 	drm_dbg_kms(&h11p->drm, "flip to 0x%08x stride %u, reads back 0x%08x\n",
 		    lower_32_bits(addr), stride, readl(h11p->read + GP_SURFACE));
@@ -209,10 +276,14 @@ static void apple_h11p_send_event(struct drm_simple_display_pipe *pipe)
 	spin_lock_irqsave(&drm->event_lock, flags);
 	event = crtc->state->event;
 	crtc->state->event = NULL;
-	if (drm_crtc_vblank_get(crtc) == 0)
-		drm_crtc_arm_vblank_event(crtc, event);
-	else
+	if (drm_crtc_vblank_get(crtc) != 0) {
 		drm_crtc_send_vblank_event(crtc, event);
+	} else if (flip_delay > 1 && !to_h11p(drm)->held_event) {
+		to_h11p(drm)->held_event = event;
+		to_h11p(drm)->held_count = flip_delay;
+	} else {
+		drm_crtc_arm_vblank_event(crtc, event);
+	}
 	spin_unlock_irqrestore(&drm->event_lock, flags);
 }
 
@@ -246,8 +317,25 @@ static irqreturn_t apple_h11p_irq(int irq, void *data)
 	if (!status)
 		return IRQ_NONE;
 	writel(status, h11p->write + IRQ_STATUS);
-	if (status & IRQ_VBLANK)
-		drm_crtc_handle_vblank(&h11p->pipe.crtc);
+	if (status & IRQ_VBLANK) {
+		struct drm_crtc *crtc = &h11p->pipe.crtc;
+		unsigned long flags;
+
+		drm_crtc_handle_vblank(crtc);
+		spin_lock_irqsave(&h11p->drm.event_lock, flags);
+		if (h11p->flip_pending) {
+			apple_h11p_write_flip(h11p, h11p->next_surface,
+					      h11p->next_stride,
+					      h11p->next_format);
+			h11p->flip_pending = false;
+		}
+		if (h11p->held_event && --h11p->held_count == 0) {
+			drm_crtc_send_vblank_event(crtc, h11p->held_event);
+			h11p->held_event = NULL;
+			drm_crtc_vblank_put(crtc);
+		}
+		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -255,6 +343,141 @@ static irqreturn_t apple_h11p_irq(int irq, void *data)
  * A blank screen still has the pipe fetching the whole framebuffer 60 times a
  * second. Stopping the plane saves about 140 mW with the screen off.
  */
+/* sRGB to linear */
+static const u32 apple_h11p_srgb_degamma[GP_DEGAMMA_ENTRIES] = {
+	0x0000000, 0x00009e8, 0x00013d0, 0x0001db9, 0x00027a1, 0x0003189,
+	0x0003b71, 0x000455a, 0x0004f42, 0x000592a, 0x0006312, 0x0006cfa,
+	0x00076e3, 0x00080cb, 0x0008ab3, 0x000949b, 0x0009e84, 0x000a86c,
+	0x000b254, 0x000bc3c, 0x000c624, 0x000d01c, 0x000da6a, 0x000e503,
+	0x000efe7, 0x000fb17, 0x0010693, 0x001125d, 0x0011e74, 0x0012ad9,
+	0x001378c, 0x001448f, 0x00151e2, 0x0015f85, 0x0016d78, 0x0017bbe,
+	0x0018a55, 0x001993e, 0x001a87a, 0x001b80a, 0x001c7ee, 0x001d826,
+	0x001e8b3, 0x001f995, 0x0020acd, 0x0021c5c, 0x0022e42, 0x002407e,
+	0x0025313, 0x0026600, 0x0027945, 0x0028ce4, 0x002a0dc, 0x002b52e,
+	0x002c9db, 0x002dee3, 0x002f446, 0x0030a06, 0x0032021, 0x0033699,
+	0x0034d6e, 0x00364a1, 0x0037c32, 0x0039421, 0x003ac6f, 0x003c51c,
+	0x003de29, 0x003f796, 0x0041163, 0x0042b92, 0x0044621, 0x0046113,
+	0x0047c66, 0x004981c, 0x004b434, 0x004d0b0, 0x004ed90, 0x0050ad3,
+	0x005287b, 0x0054688, 0x00564fa, 0x00583d1, 0x005a30f, 0x005c2b2,
+	0x005e2bd, 0x006032e, 0x0062407, 0x0064547, 0x00666f0, 0x0068901,
+	0x006ab7b, 0x006ce5e, 0x006f1aa, 0x0071561, 0x0073982, 0x0075e0d,
+	0x0078303, 0x007a865, 0x007ce32, 0x007f46c, 0x0081b11, 0x0084223,
+	0x00869a3, 0x008918f, 0x008b9ea, 0x008e2b2, 0x0090be9, 0x009358e,
+	0x0095fa2, 0x0098a26, 0x009b519, 0x009e07d, 0x00a0c50, 0x00a3895,
+	0x00a654a, 0x00a9270, 0x00ac008, 0x00aee12, 0x00b1c8f, 0x00b4b7d,
+	0x00b7adf, 0x00baab4, 0x00bdafc, 0x00c0bb8, 0x00c3ce8, 0x00c6e8c,
+	0x00ca0a5, 0x00cd334, 0x00d0637, 0x00d39b0, 0x00d6d9f, 0x00da204,
+	0x00dd6e0, 0x00e0c33, 0x00e41fc, 0x00e783d, 0x00eaef6, 0x00ee627,
+	0x00f1dcf, 0x00f55f1, 0x00f8e8b, 0x00fc79f, 0x010012c, 0x0103b32,
+	0x01075b3, 0x010b0ae, 0x010ec23, 0x0112814, 0x011647f, 0x011a166,
+	0x011dec9, 0x0121ca7, 0x0125b02, 0x01299d9, 0x012d92e, 0x01318ff,
+	0x013594d, 0x0139a1a, 0x013db64, 0x0141d2c, 0x0145f73, 0x014a238,
+	0x014e57d, 0x0152940, 0x0156d83, 0x015b246, 0x015f789, 0x0163d4d,
+	0x0168391, 0x016ca55, 0x017119b, 0x0175962, 0x017a1ab, 0x017ea76,
+	0x01833c3, 0x0187d92, 0x018c7e4, 0x01912b9, 0x0195e11, 0x019a9ec,
+	0x019f64b, 0x01a432e, 0x01a9096, 0x01ade81, 0x01b2cf2, 0x01b7be7,
+	0x01bcb62, 0x01c1b62, 0x01c6be7, 0x01cbcf3, 0x01d0e85, 0x01d609d,
+	0x01db33c, 0x01e0662, 0x01e5a0f, 0x01eae43, 0x01f02ff, 0x01f5843,
+	0x01fae0f, 0x0200464, 0x0205b41, 0x020b2a7, 0x0210a96, 0x021630e,
+	0x021bc10, 0x022159c, 0x0226fb2, 0x022ca52, 0x023257d, 0x0238133,
+	0x023dd73, 0x0243a3f, 0x0249796, 0x024f579, 0x02553e8, 0x025b2e3,
+	0x026126b, 0x026727f, 0x026d320, 0x027344e, 0x0279609, 0x027f852,
+	0x0285b28, 0x028be8d, 0x0292280, 0x0298701, 0x029ec11, 0x02a51b0,
+	0x02ab7de, 0x02b1e9c, 0x02b85e9, 0x02bedc5, 0x02c5632, 0x02cbf2f,
+	0x02d28bd, 0x02d92db, 0x02dfd8a, 0x02e68ca, 0x02ed49c, 0x02f40ff,
+	0x02fadf4, 0x0301b7b, 0x0308994, 0x030f840, 0x031677e, 0x031d74f,
+	0x03247b3, 0x032b8ab, 0x0332a36, 0x0339c55, 0x0340f07, 0x034824e,
+	0x034f62a, 0x0356a99, 0x035df9e, 0x0365538, 0x036cb66, 0x037422b,
+	0x037b985, 0x0383174, 0x038a9fa, 0x0392316, 0x0399cc9, 0x03a1712,
+	0x03a91f2, 0x03b0d69, 0x03b8978, 0x03c061e, 0x03c835c, 0x03d0131,
+	0x03d7f9f, 0x03dfea5, 0x03e7e44, 0x03efe7b, 0x03f7f4c, 0x04000b5,
+	0x04082b8, 0x0410554, 0x041888a, 0x0420c5a, 0x04290c5, 0x04315c9,
+	0x0439b68, 0x04421a2, 0x044a877, 0x0452fe7, 0x045b7f2, 0x0464099,
+	0x046c9dc, 0x04753ba, 0x047de35, 0x048694c, 0x048f500, 0x0498150,
+	0x04a0e3d, 0x04a9bc8, 0x04b29ef, 0x04bb8b4, 0x04c4817, 0x04cd818,
+	0x04d68b7, 0x04df9f4, 0x04e8bd0, 0x04f1e4a, 0x04fb163, 0x050451c,
+	0x050d973, 0x0516e6a, 0x0520401, 0x0529a37, 0x053310d, 0x053c884,
+	0x054609b, 0x054f952, 0x05592ab, 0x0562ca4, 0x056c73e, 0x057627a,
+	0x057fe57, 0x0589ad6, 0x05937f7, 0x059d5ba, 0x05a741f, 0x05b1326,
+	0x05bb2d1, 0x05c531e, 0x05cf40e, 0x05d95a1, 0x05e37d8, 0x05edab2,
+	0x05f7e30, 0x0602252, 0x060c717, 0x0616c82, 0x0621290, 0x062b944,
+	0x063609c, 0x0640899, 0x064b13b, 0x0655a83, 0x0660470, 0x066af03,
+	0x0675a3c, 0x068061c, 0x068b2a1, 0x0695fcd, 0x06a0d9f, 0x06abc18,
+	0x06b6b39, 0x06c1b00, 0x06ccb6f, 0x06d7c85, 0x06e2e43, 0x06ee0a9,
+	0x06f93b7, 0x070476d, 0x070fbcb, 0x071b0d2, 0x0726682, 0x0731cdb,
+	0x073d3dd, 0x0748b88, 0x07543dd, 0x075fcdb, 0x076b683, 0x07770d5,
+	0x0782bd2, 0x078e778, 0x079a3c9, 0x07a60c5, 0x07b1e6b, 0x07bdcbd,
+	0x07c9bba, 0x07d5b62, 0x07e1bb5, 0x07edcb5, 0x07f9e60, 0x08060b7,
+	0x08123ba, 0x081e76a, 0x082abc7, 0x08370d0, 0x0843686, 0x084fce9,
+	0x085c3f9, 0x0868bb7, 0x0875422, 0x0881d3b, 0x088e702, 0x089b176,
+	0x08a7c9a, 0x08b486b, 0x08c14eb, 0x08ce21a, 0x08daff8, 0x08e7e85,
+	0x08f4dc1, 0x0901dac, 0x090ee47, 0x091bf92, 0x092918c, 0x0936437,
+	0x0943792, 0x0950b9d, 0x095e059, 0x096b5c5, 0x0978be3, 0x09862b1,
+	0x0993a31, 0x09a1262, 0x09aeb44, 0x09bc4d8, 0x09c9f1e, 0x09d7a16,
+	0x09e55c0, 0x09f321d, 0x0a00f2c, 0x0a0ecee, 0x0a1cb62, 0x0a2aa8a,
+	0x0a38a64, 0x0a46af2, 0x0a54c34, 0x0a62e29, 0x0a710d2, 0x0a7f42e,
+	0x0a8d83f, 0x0a9bd04, 0x0aaa27e, 0x0ab88ac, 0x0ac6f8f, 0x0ad5726,
+	0x0ae3f73, 0x0af2875, 0x0b0122c, 0x0b0fc99, 0x0b1e7bc, 0x0b2d394,
+	0x0b3c022, 0x0b4ad67, 0x0b59b62, 0x0b68a13, 0x0b7797b, 0x0b86999,
+	0x0b95a6f, 0x0ba4bfc, 0x0bb3e3f, 0x0bc313b, 0x0bd24ed, 0x0be1958,
+	0x0bf0e7a, 0x0c00455, 0x0c0fae7, 0x0c1f232, 0x0c2ea35, 0x0c3e2f1,
+	0x0c4dc66, 0x0c5d693, 0x0c6d17a, 0x0c7cd1a, 0x0c8c973, 0x0c9c686,
+	0x0cac453, 0x0cbc2d9, 0x0ccc21a, 0x0cdc214, 0x0cec2c9, 0x0cfc438,
+	0x0d0c662, 0x0d1c947, 0x0d2cce6, 0x0d3d141, 0x0d4d656, 0x0d5dc27,
+	0x0d6e2b4, 0x0d7e9fc, 0x0d8f200, 0x0d9fac0, 0x0db043c, 0x0dc0e75,
+	0x0dd1969, 0x0de251b, 0x0df3189, 0x0e03eb3, 0x0e14c9b, 0x0e25b40,
+	0x0e36aa2, 0x0e47ac2, 0x0e58b9f, 0x0e69d3a, 0x0e7af93, 0x0e8c2aa,
+	0x0e9d67e, 0x0eaeb12, 0x0ec0063, 0x0ed1674, 0x0ee2d43, 0x0ef44d1,
+	0x0f05d1e, 0x0f1762a, 0x0f28ff5, 0x0f3aa80, 0x0f4c5cb, 0x0f5e1d5,
+	0x0f6fea0, 0x0f81c2a, 0x0f93a75, 0x0fa597f, 0x0fb794b, 0x0fc99d7,
+	0x0fdbb24, 0x0fedd31, 0x1000000, 0x14eed74,
+};
+
+/*
+ * With every color stage bypassed the panel's light output is linear in the
+ * pixel value (measured on the iPad: a 50% checkerboard matches gray 128),
+ * so sRGB content looks washed out. Decoding it in the plane fixes that.
+ */
+static bool degamma = true;
+
+static void apple_h11p_set_degamma(struct apple_h11p *h11p)
+{
+	int n, i;
+
+	if (!h11p->has_degamma)
+		return;
+
+	if (!degamma) {
+		writel(GP_BYPASS_ALL, h11p->write + GP_COLOR_BYPASS);
+	} else {
+		for (n = 0; n < 3; n++)
+			for (i = 0; i < GP_DEGAMMA_ENTRIES; i++)
+				writel(apple_h11p_srgb_degamma[i],
+				       h11p->write + GP_DEGAMMA +
+				       n * GP_DEGAMMA_STEP + 4 * i);
+		writel(GP_BYPASS_CSC | GP_BYPASS_MATRIX | GP_BYPASS_REGAMMA,
+		       h11p->write + GP_COLOR_BYPASS);
+	}
+	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
+}
+
+static struct apple_h11p *apple_h11p_the_one;
+
+static int apple_h11p_degamma_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret && apple_h11p_the_one)
+		apple_h11p_set_degamma(apple_h11p_the_one);
+	return ret;
+}
+
+static const struct kernel_param_ops apple_h11p_degamma_ops = {
+	.set = apple_h11p_degamma_set,
+	.get = param_get_bool,
+};
+module_param_cb(degamma, &apple_h11p_degamma_ops, &degamma, 0644);
+
 static void apple_h11p_scanout(struct apple_h11p *h11p, bool on)
 {
 	u32 ctrl = readl(h11p->read + GP_CTRL);
@@ -271,8 +494,10 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 
 	apple_h11p_scanout(h11p, true);
+	apple_h11p_set_degamma(h11p);
 	apple_h11p_flip(h11p, plane_state);
 	drm_panel_enable(h11p->panel);
+	backlight_enable(h11p->backlight);
 	drm_crtc_vblank_on(&pipe->crtc);
 	apple_h11p_send_event(pipe);
 }
@@ -285,7 +510,16 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 
+	spin_lock_irq(&h11p->drm.event_lock);
+	h11p->flip_pending = false;
+	if (h11p->held_event) {
+		drm_crtc_send_vblank_event(&pipe->crtc, h11p->held_event);
+		h11p->held_event = NULL;
+		drm_crtc_vblank_put(&pipe->crtc);
+	}
+	spin_unlock_irq(&h11p->drm.event_lock);
 	drm_crtc_vblank_off(&pipe->crtc);
+	backlight_disable(h11p->backlight);
 	drm_panel_disable(h11p->panel);
 	apple_h11p_scanout(h11p, false);
 }
@@ -294,6 +528,44 @@ static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
 				   struct drm_plane_state *old_state)
 {
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
+
+	struct drm_plane_state *state = pipe->plane.state;
+	struct drm_crtc *crtc = &pipe->crtc;
+	unsigned long flags;
+
+	/*
+	 * Hand the flip to the frame interrupt, which writes it and sends the
+	 * event. Without a running vblank, or with the previous event still
+	 * held, fall back to writing now.
+	 */
+	if (flip_in_irq && state && state->fb && crtc->state->active &&
+	    drm_crtc_vblank_get(crtc) == 0) {
+		spin_lock_irqsave(&h11p->drm.event_lock, flags);
+		if (!h11p->held_event) {
+			h11p->next_surface = lower_32_bits(
+				drm_fb_dma_get_gem_addr(state->fb, state, 0));
+			h11p->next_stride = state->fb->pitches[0];
+			h11p->next_format =
+				state->fb->format->format == DRM_FORMAT_XRGB2101010 ?
+				GP_FORMAT_XRGB2101010 : GP_FORMAT_XRGB8888;
+			h11p->flip_pending =
+				h11p->next_surface != h11p->live_surface ||
+				h11p->next_stride != h11p->live_stride ||
+				h11p->next_format != h11p->live_format;
+			if (crtc->state->event) {
+				h11p->held_event = crtc->state->event;
+				h11p->held_count = max(flip_delay, 1U);
+				crtc->state->event = NULL;
+				spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+				return;
+			}
+			spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+			drm_crtc_vblank_put(crtc);
+			return;
+		}
+		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+		drm_crtc_vblank_put(crtc);
+	}
 
 	apple_h11p_flip(h11p, pipe->plane.state);
 	apple_h11p_send_event(pipe);
@@ -421,6 +693,34 @@ static void apple_h11p_boost_color(struct apple_h11p *h11p)
 	writel(1, h11p->write + WPC_LATCH);
 }
 
+/*
+ * The status bit for the frame interrupt latches whether or not it is enabled,
+ * so the refresh rate iBoot set up can be timed before the interrupt is
+ * requested: clear it, wait for it, a few times over. T8027 (iPad Pro, 120 Hz
+ * panel) is why this is not a constant.
+ */
+static u32 apple_h11p_measure_refresh(struct apple_h11p *h11p)
+{
+	ktime_t t0 = 0, t;
+	u32 v;
+	int i, ret;
+
+	for (i = 0; i < 9; i++) {
+		writel(IRQ_VBLANK, h11p->write + IRQ_STATUS);
+		ret = readl_poll_timeout(h11p->read + IRQ_STATUS, v,
+					 v & IRQ_VBLANK, 50, 100000);
+		if (ret)
+			return 60;
+		t = ktime_get();
+		if (i == 0)
+			t0 = t;
+	}
+	t = ktime_sub(t, t0);
+	if (!ktime_to_ns(t))
+		return 60;
+	return DIV_ROUND_CLOSEST_ULL(8ULL * NSEC_PER_SEC, ktime_to_ns(t));
+}
+
 static void apple_h11p_read_mode(struct apple_h11p *h11p)
 {
 	u32 size = readl(h11p->read + GP_DST_SIZE);
@@ -429,7 +729,7 @@ static void apple_h11p_read_mode(struct apple_h11p *h11p)
 
 	h11p->mode = (struct drm_display_mode) {
 		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
-		.clock = width * height * 60 / 1000,
+		.clock = width * height * h11p->refresh / 1000,
 		.hdisplay = width,
 		.hsync_start = width,
 		.hsync_end = width,
@@ -498,6 +798,7 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	struct apple_h11p *h11p;
 	struct drm_device *drm;
 	struct device_node *np;
+	u32 idle;
 	int ret;
 
 	h11p = devm_drm_dev_alloc(&pdev->dev, &apple_h11p_driver,
@@ -505,11 +806,23 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	if (IS_ERR(h11p))
 		return PTR_ERR(h11p);
 
+	/*
+	 * The iPad's eDP panel has no driver: iBoot trains the link and it
+	 * stays up, so a pipe without a panel just leaves it alone.
+	 */
 	np = of_parse_phandle(pdev->dev.of_node, "panel", 0);
-	h11p->panel = of_drm_find_panel(np);
-	of_node_put(np);
-	if (IS_ERR(h11p->panel))
-		return dev_err_probe(&pdev->dev, PTR_ERR(h11p->panel), "no panel\n");
+	if (np) {
+		h11p->panel = of_drm_find_panel(np);
+		of_node_put(np);
+		if (IS_ERR(h11p->panel))
+			return dev_err_probe(&pdev->dev, PTR_ERR(h11p->panel),
+					     "no panel\n");
+	}
+
+	h11p->backlight = devm_of_find_backlight(&pdev->dev);
+	if (IS_ERR(h11p->backlight))
+		return dev_err_probe(&pdev->dev, PTR_ERR(h11p->backlight),
+				     "no backlight\n");
 
 	drm = &h11p->drm;
 	platform_set_drvdata(pdev, h11p);
@@ -548,13 +861,37 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "no 36 bit DMA\n");
 
+	/*
+	 * On T8027 DRAM crosses from the 0x8 into the 0x9 window, so buffers
+	 * must come from a pool inside the window the pipe's high bits point
+	 * at. The device tree gives one through memory-region.
+	 */
+	if (of_property_present(pdev->dev.of_node, "memory-region")) {
+		ret = of_reserved_mem_device_init(&pdev->dev);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "no buffer pool\n");
+	}
+
 	ret = apple_h11p_read_surface_hi(h11p);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "cannot tell where the pipe is fetching from\n");
 
+	h11p->has_degamma = of_property_read_bool(pdev->dev.of_node,
+						  "apple,linear-panel");
+	apple_h11p_the_one = h11p;
+	apple_h11p_set_degamma(h11p);
+	if (!of_property_read_u32(pdev->dev.of_node, "apple,idle-subframes",
+				  &idle) && idle <= 8) {
+		writel(idle, h11p->write + VFTG_IDLE_SUBFRAMES);
+		msleep(50);
+	}
+	h11p->refresh = apple_h11p_measure_refresh(h11p);
 	apple_h11p_read_mode(h11p);
-	apple_h11p_boost_color(h11p);
+	if (!of_property_read_bool(pdev->dev.of_node, "apple,no-color-boost"))
+		apple_h11p_boost_color(h11p);
+	drm_info(drm, "%ux%u@%u, surface high bits 0x%x\n", h11p->mode.hdisplay,
+		 h11p->mode.vdisplay, h11p->refresh, h11p->surface_hi);
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
@@ -570,13 +907,21 @@ static int apple_h11p_probe(struct platform_device *pdev)
 				 &apple_h11p_connector_helper_funcs);
 	ret = drm_connector_init(drm, &h11p->connector,
 				 &apple_h11p_connector_funcs,
-				 DRM_MODE_CONNECTOR_DSI);
+				 h11p->panel ? DRM_MODE_CONNECTOR_DSI :
+					       DRM_MODE_CONNECTOR_eDP);
 	if (ret)
 		return ret;
 
+	/*
+	 * The 10 bit word iBoot leaves is not plain XRGB2101010 on the iPad:
+	 * dark colors come out black, as they would with Apple's extended
+	 * range encoding, where black is 384. Offer 8 bit only there.
+	 */
 	ret = drm_simple_display_pipe_init(drm, &h11p->pipe, &apple_h11p_pipe_funcs,
 					   apple_h11p_formats,
-					   ARRAY_SIZE(apple_h11p_formats), NULL,
+					   of_property_read_bool(pdev->dev.of_node,
+								 "apple,no-xrgb2101010") ?
+					   1 : ARRAY_SIZE(apple_h11p_formats), NULL,
 					   &h11p->connector);
 	if (ret)
 		return ret;
