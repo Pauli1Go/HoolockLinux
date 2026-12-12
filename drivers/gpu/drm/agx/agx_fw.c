@@ -65,6 +65,27 @@ module_param(rn_blocks, uint, 0444);
  * while the previous one's 3D job does, and its 3D job finds its barrier
  * already open. Compute jobs always run alone.
  */
+/*
+ * Out of parameter heap the firmware stops the TA unit and polls the block
+ * control for more blocks. 1: a job that times out gets more blocks instead
+ * of wedging the GPU.
+ */
+static unsigned int heap_grow = 1;
+module_param(heap_grow, uint, 0644);
+/* TA command +0x550: ask the host (event 7) before a partial render */
+static unsigned int sync_grow = 1;
+module_param(sync_grow, uint, 0644);
+/*
+ * Buffer manager counters +0 and +0x14: while they differ the firmware waits
+ * for an older scene to free pages instead of asking for more (0xac64).
+ * 1: +0 = +0x14 before every TA job, 2: +0 = +0x14 + 1.
+ */
+static unsigned int ctr_fix = 1;
+module_param(ctr_fix, uint, 0644);
+/* experiment: level the counters of a stalled TA job in the timeout handler */
+static unsigned int stall_fix;
+module_param(stall_fix, uint, 0644);
+
 static unsigned int pipeline = 1;
 module_param(pipeline, uint, 0644);
 
@@ -656,7 +677,7 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 #define RN_BUDGET_W	8192
 #define RN_BUDGET_H	4096
 #define RN_BLOCKS	clamp(rn_blocks, 16U, 512U)	/* parameter heap, 128K blocks */
-#define RN_MAX_BLOCKS	(2 * RN_BLOCKS)
+#define RN_MAX_BLOCKS	(4 * RN_BLOCKS)	/* list size; the heap grows up to it */
 #define RN_ALLOC_BLOCKS	64		/* blocks per allocation, 8M */
 
 static u64 gva(u32 o)
@@ -703,7 +724,14 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	bms = rs->bms = agx_alloc_c(agx, 0x100, 0x100, CL_BUF);
 	plist = agx_alloc(agx, RN_MAX_BLOCKS * 32 * 4, AGX_PAGE);
 	blist = agx_alloc_c(agx, 0x20 * RN_MAX_BLOCKS, 0x100, CL_BUF);
-	bctl = agx_alloc_c(agx, 0x40, 0x40, CL_BUF);
+	/*
+	 * Not in the firmware's cached mapping: it polls +4 for blocks added
+	 * while a job waits for memory.
+	 */
+	bctl = agx_alloc(agx, 0x40, 0x40);
+	rs->blist = blist;
+	rs->bctl = bctl;
+	rs->blocks = RN_BLOCKS;
 
 	/* 8M of heap is too much for the chunk; 1M ran out at 3000 draws */
 	pages = 0;
@@ -750,6 +778,89 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	put64(agx, bms + 0xb0, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
 	put64(agx, bms + 0xbc, fw_va(agx_alloc(agx, 0x100, 0x40)));
 	return 0;
+}
+
+/*
+ * Append blocks to a set's heap. The firmware takes them when the block
+ * control names more than it has (0x23154), also for a TA unit it stopped.
+ */
+static u32 agx_heap_grow(struct agx_device *agx, struct agx_rn_set *rs, u32 want)
+{
+	u32 got = 0, n, i;
+	dma_addr_t pages;
+
+	/* the block ring wraps at max_blocks, so it must exceed the count */
+	want = min(want, RN_MAX_BLOCKS - 1 - rs->blocks);
+	while (got < want) {
+		n = min(RN_ALLOC_BLOCKS, want - got);
+		if (!dmam_alloc_coherent(agx->dev, n * SZ_128K, &pages,
+					 GFP_KERNEL | __GFP_NOWARN))
+			break;
+		for (i = 0; i < n * 8; i++)
+			put32(agx, rs->blist + (rs->blocks * 8 + i) * 4,
+			      pages / SZ_4K + i * 4);
+		rs->blocks += n;
+		got += n;
+	}
+	if (got) {
+		wmb();
+		put32(agx, rs->bctl, rs->blocks);
+		put32(agx, rs->bctl + 4, rs->blocks);
+	}
+	return got;
+}
+
+/* Device control 0xe: the answer to a grow request, with its cookie. */
+static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
+{
+	u32 st = agx->chan_state[CH_DEVCTRL], w, msg;
+
+	mutex_lock(&agx->q_lock);
+	w = get32(agx, st + 0x20);
+	msg = agx->chan_ring[CH_DEVCTRL] + w * 0x30;
+	memset(agx->buf + msg, 0, 0x30);
+	put32(agx, msg, 0xe);
+	put32(agx, msg + 4, grown);
+	put32(agx, msg + 8, get32(agx, e + 8));
+	put32(agx, msg + 0xc, get32(agx, e + 4));
+	put32(agx, msg + 0x10, get32(agx, e + 0xc));
+	put32(agx, msg + 0x14, get32(agx, e + 0x10));
+	put64(agx, msg + 0x18, get_unaligned_le64(agx->buf + e + 0x14));
+	put32(agx, st + 0x20, (w + 1) % RING_SIZE);
+	agx_doorbell(agx, 0x11);
+	mutex_unlock(&agx->q_lock);
+}
+
+/*
+ * Grow requests (event 7: vm slot, buffer slot, counter, TA unit, cookie):
+ * a TA job ran out of heap and the firmware stopped its unit. More blocks and
+ * the answer let it go on; the answer "not grown" asks for a partial render.
+ */
+static u32 agx_grow_requests(struct agx_device *agx)
+{
+	u32 st = agx->chan_state[CH_EVENT], w, e, n, got, handled = 0;
+
+	mutex_lock(&agx->grow_lock);
+	w = get32(agx, st + 0x20);
+	for (; w < 0x100 && agx->ev_seen != w; agx->ev_seen = (agx->ev_seen + 1) % 0x100) {
+		e = agx->chan_ring[CH_EVENT] + agx->ev_seen * 0x38;
+		if (get32(agx, e) != 7)
+			continue;
+		n = get32(agx, e + 8);
+		got = 0;
+		if (n < AGX_RN_SETS && READ_ONCE(heap_grow))
+			got = agx_heap_grow(agx, &agx->rn.set[n],
+					    max(RN_ALLOC_BLOCKS, agx->rn.set[n].blocks / 4));
+		if (got)
+			dev_info_ratelimited(agx->dev, "set %u: parameter heap grown to %u blocks\n",
+					     n, agx->rn.set[n].blocks);
+		else
+			dev_warn_ratelimited(agx->dev, "set %u: parameter heap full\n", n);
+		agx_grow_ack(agx, e, got);
+		handled++;
+	}
+	mutex_unlock(&agx->grow_lock);
+	return handled;
 }
 
 static int agx_render_init(struct agx_device *agx)
@@ -904,6 +1015,7 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 	 * job for a partial render (firmware 0xad5c, 0xae48).
 	 */
 	put32(agx, cmd + 0x480, EV_3D + n);
+	put32(agx, cmd + 0x550, !!READ_ONCE(sync_grow));
 	put32(agx, cmd + 0x484, rs->frag_stamp);
 }
 
@@ -1086,6 +1198,8 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	memset(agx->buf + sc, 0, 0x100);
 	put64(agx, sc + 0x20, 1);
 	put64(agx, sc + 0x60, 1);
+	if (READ_ONCE(ctr_fix))
+		put32(agx, rs->bmd, get32(agx, rs->bmd + 0x14) + (READ_ONCE(ctr_fix) == 2));
 	rn_ta(agx, rs, rc, ctx, r, &t, utile);
 	rn_frag(agx, rs, rc, ctx, r, &t, utile);
 
@@ -1154,10 +1268,14 @@ static bool agx_complete(struct agx_device *agx)
 		dma_rmb();
 		if (f->ts_end)
 			WRITE_ONCE(*f->ts_end, ktime_get_ns());
-		dma_fence_signal_locked(f->fence);
-		done[n++] = f->fence;
-		f->fence = NULL;
+		/*
+		 * Free the record first: the signal frees a scheduler credit,
+		 * and agx_fw_render() looks for a free set without this lock.
+		 */
+		done[n] = f->fence;
+		WRITE_ONCE(f->fence, NULL);
 		f->ts_end = NULL;
+		dma_fence_signal_locked(done[n++]);
 	}
 	spin_unlock_irqrestore(&agx->fence_lock, flags);
 	for (i = 0; i < n; i++)
@@ -1209,6 +1327,47 @@ void agx_fw_timeout(struct agx_device *agx)
 	if (agx_complete(agx)) {
 		dev_warn(agx->dev, "job finished without an event\n");
 		return;
+	}
+	/*
+	 * A TA job that ran out of heap: the firmware keeps the unit stopped
+	 * until the block control names more blocks.
+	 */
+	for (i = 0; i < AGX_RN_SETS; i++) {
+		struct agx_rn_set *rs = &agx->rn.set[i];
+		u32 k, got;
+
+		if (!agx->fl[i].fence || (s32)(get32(agx, rs->stamps) - rs->ta_stamp) >= 0)
+			continue;
+		dev_warn(agx->dev,
+			 "set %u: TA stalled, heap %u blocks (fw %u, pages %u), counters %u/%u, ctl %u/%u, rgx 0x14648 %#x\n",
+			 i, rs->blocks, get32(agx, rs->bmd + 0x30), get32(agx, rs->bmd + 0x28),
+			 get32(agx, rs->bmd), get32(agx, rs->bmd + 0x14),
+			 get32(agx, rs->bctl), get32(agx, rs->bctl + 4),
+			 readl(agx->rgx + 0x14648));
+		{
+			u32 st = agx->chan_state[CH_EVENT], w = get32(agx, st + 0x20);
+
+			for (k = 3; k >= 1; k--) {
+				u32 e = agx->chan_ring[CH_EVENT] + (w + 0x100 - k) % 0x100 * 0x38;
+
+				dev_warn(agx->dev, "event[-%u]: %x %x %x %x %x %llx\n", k,
+					 get32(agx, e), get32(agx, e + 4), get32(agx, e + 8),
+					 get32(agx, e + 0xc), get32(agx, e + 0x10),
+					 get_unaligned_le64(agx->buf + e + 0x14));
+			}
+		}
+		got = agx_grow_requests(agx);
+		if (!got && READ_ONCE(stall_fix)) {
+			put32(agx, rs->bmd, get32(agx, rs->bmd + 0x14));
+			dev_warn(agx->dev, "set %u: counters levelled at %u\n", i, get32(agx, rs->bmd));
+		}
+		for (k = 0; got && k < 30; k++) {
+			msleep(10);
+			if ((s32)(get32(agx, rs->stamps) - rs->ta_stamp) >= 0) {
+				agx_complete(agx);
+				return;
+			}
+		}
 	}
 	st = readq(agx->rgx + RGX_MMU_FAULT_STATUS);
 	dev_err(agx->dev,
@@ -1302,6 +1461,7 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 
 	/* 0x42 only says "check the channels"; a job's end is one reason. */
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
+		agx_grow_requests(agx);
 		agx_drain(agx);
 		agx_complete(agx);
 		mutex_lock(&agx->q_lock);
@@ -1371,6 +1531,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 		return -ENOMEM;
 	agx->buf = buf;
 	mutex_init(&agx->q_lock);
+	mutex_init(&agx->grow_lock);
 	agx_build(agx, init, table, table_pa);
 	ret = agx_vm_map_chunk(agx);
 	if (ret)

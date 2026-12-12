@@ -81,6 +81,8 @@ struct agx_device {
 		struct agx_rn_set {
 			bool inited;
 			u32 bmd, bms, tilemap, tpc, heapmeta, pre;
+			/* block list, block control, blocks in the list */
+			u32 blist, bctl, blocks;
 			/* stamps: TA at +0, 3D at +0x40; their last values */
 			u32 stamps, ta_stamp, frag_stamp;
 			/* not queued yet, see agx_pending() */
@@ -90,6 +92,8 @@ struct agx_device {
 		u32 seq;	/* next command slot */
 	} rn;
 	bool wedged;
+	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
+	struct mutex grow_lock;
 	struct mutex q_lock;	/* the queues' rings and run messages */
 
 	/*
