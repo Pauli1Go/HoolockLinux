@@ -224,8 +224,16 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* a device on the wakeup path keeps its domain on through system sleep */
-	ps->genpd.flags |= GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_ACTIVE_WAKEUP;
+	ps->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+	/*
+	 * A device on the wakeup path keeps its domain on through system sleep.
+	 * The A12Z GPU needs that: its firmware is loaded by iBSS and cannot
+	 * be started a second time. Only for domains that ask for it, and on T8027,
+	 * where it was tested for all domains.
+	 */
+	if (of_property_read_bool(node, "apple,active-wakeup") ||
+	    of_machine_is_compatible("apple,t8027"))
+		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	ps->genpd.name = name;
 	ps->genpd.power_on = apple_pmgr_ps_power_on;
 	ps->genpd.power_off = apple_pmgr_ps_power_off;

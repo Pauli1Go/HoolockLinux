@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * Apple A12 GPU (AGX G11P). The firmware's structures are described in the
- * badapple docs/gpu.md; offsets in comments name the firmware functions they
- * come from.
+ * badapple docs/gpu.md.
  *
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  */
@@ -122,6 +121,7 @@ struct agx_device {
 		u32 stamp, value;
 		u64 seq;
 		u64 *ts_end;	/* end timestamp, written as the fence signals */
+		bool lost;	/* in flight at a firmware halt, see agx_recover() */
 	} fl[AGX_RN_SETS + AGX_CP_SETS];
 	/*
 	 * The last compute and the last render job submitted: a job waits for
@@ -147,6 +147,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 void agx_fw_timeout(struct agx_device *agx);
 unsigned int agx_fw_credits(bool render);
 void agx_gap_init(struct agx_device *agx);
+void agx_fw_set_instance(struct agx_device *agx);
+void agx_fw_suspend(struct agx_device *agx);
+void agx_fw_resume(struct agx_device *agx);
 void agx_fw_flush_tlb_level(struct agx_device *agx, u32 ctx, int level);
 extern unsigned int agx_bind_flush;
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);

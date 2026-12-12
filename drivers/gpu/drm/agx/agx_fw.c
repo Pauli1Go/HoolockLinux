@@ -23,25 +23,32 @@
 #include "agx.h"
 
 /*
- * Nothing throttles the GPU for heat: the firmware's thermal and PPM limits
- * are pinned below. The top pstate, 1098 MHz, gets the phone hot under a
- * long load, so the default stops at 740 MHz, about half the power.
+ * Bring-up aid: 1 boots the firmware but stops before the init block, and
+ * probe fails. The firmware cannot be started again in that boot.
  */
-static bool stop_before_init = true;
-module_param(stop_before_init, bool, 0644);
+static bool stop_before_init;
+module_param(stop_before_init, bool, 0444);
+MODULE_PARM_DESC(stop_before_init, "bring-up only: stop before the init block, probe fails");
 
+/*
+ * Nothing throttles the GPU for heat: the firmware's thermal and PPM limits
+ * are pinned below. The top pstate, 1098 MHz, gets the tablet hot under a
+ * long load, so the default stops at 740 MHz, about half the power. Read
+ * only: there is no thermal protection to fall back on at runtime.
+ */
 static unsigned int max_pstate = 4;
-static struct agx_device *pstate_agx;
+static struct agx_device *pstate_agx;	/* set once probe succeeded */
 static u32 pstate_ha, pstate_hb;
 static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb);
 
-/* Runtime writes rewrite the firmware's limits (A12Z experiments, RUN503) */
+/* Writes after probe rewrite the firmware's limits (the parameter is 0444) */
 static int max_pstate_set(const char *val, const struct kernel_param *kp)
 {
 	int ret = param_set_uint(val, kp);
+	struct agx_device *agx = READ_ONCE(pstate_agx);
 
-	if (!ret && pstate_agx)
-		agx_write_pstate(pstate_agx, pstate_ha, pstate_hb);
+	if (!ret && agx)
+		agx_write_pstate(agx, pstate_ha, pstate_hb);
 	return ret;
 }
 
@@ -49,14 +56,15 @@ static const struct kernel_param_ops max_pstate_ops = {
 	.set = max_pstate_set,
 	.get = param_get_uint,
 };
-module_param_cb(max_pstate, &max_pstate_ops, &max_pstate, 0644);
+module_param_cb(max_pstate, &max_pstate_ops, &max_pstate, 0444);
+MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 
 /*
  * The firmware powers the GPU down by itself after this many of its 16 ms
  * background ticks without work. RegionC +0x34 is the switch and +0xb38c the
  * delay, but the firmware only copies them when it boots (and after a reset):
- * a later write is not seen (analysis of g11g 20G81: latch 0x7408, dirty
- * flag 0xcbc30). +0x38 has to stay 0.
+ * a later write is not seen (found by static analysis of the firmware: the
+ * values are latched behind a dirty flag). +0x38 has to stay 0.
  *
  * Left on from the start the firmware sporadically started the first
  * geometry job after such a power-off before the GPU's state was loaded
@@ -74,15 +82,18 @@ module_param_cb(max_pstate, &max_pstate_ops, &max_pstate, 0644);
  * automatic clock gating of the domain is not involved) and the firmware
  * does not recover. Until that is understood the GPU stays on; it costs
  * about 90 mW in system sleep. 6 (about 100 ms) switches the mechanism on.
+ * Experimental, so it can only be set on the command line.
  */
 static unsigned int idle_off;
 static unsigned int idle_hold_ms = 100;
-module_param(idle_hold_ms, uint, 0644);
+module_param(idle_hold_ms, uint, 0444);
 MODULE_PARM_DESC(idle_hold_ms, "Idle time before the firmware may power the GPU down");
 static bool idle_on;			/* the firmware's switch, under q_lock */
 static unsigned int idle_cycles, idle_slow;
 module_param(idle_cycles, uint, 0444);
+MODULE_PARM_DESC(idle_cycles, "statistics: GPU power-ups after an idle power-down");
 module_param(idle_slow, uint, 0444);
+MODULE_PARM_DESC(idle_slow, "statistics: power-ups that took more than 400 polls (20-40 ms)");
 static void agx_write_idle_off(struct agx_device *agx);
 static void agx_idle_off_work(struct work_struct *work);
 static DECLARE_DELAYED_WORK(idle_off_dwork, agx_idle_off_work);
@@ -97,68 +108,71 @@ static const struct kernel_param_ops idle_off_ops = {
 	.set = idle_off_set,
 	.get = param_get_uint,
 };
-module_param_cb(idle_off, &idle_off_ops, &idle_off, 0644);
-MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
+module_param_cb(idle_off, &idle_off_ops, &idle_off, 0444);
+MODULE_PARM_DESC(idle_off, "experimental, see the warning in agx_fw.c: idle ticks before the firmware may power the GPU down, 0 never");
 
-/* Send InitBuffer before every TA job (0: only before the first) */
 /*
  * 1: after a fault or hang the firmware halts; let it reset the GPU and go on
  * (agx_recover()). 0: leave it halted, every later job fails until reboot.
  */
 static bool recover = true;
 module_param(recover, bool, 0644);
+MODULE_PARM_DESC(recover, "resume the firmware after a GPU fault");
+/* Time for the GPU to settle after a reset, at most RECOVER_SETTLE_MAX_MS */
+#define RECOVER_SETTLE_MAX_MS	1000U
 static unsigned int recover_settle_ms = 20;
 module_param(recover_settle_ms, uint, 0644);
-MODULE_PARM_DESC(recover, "resume the firmware after a GPU fault");
+MODULE_PARM_DESC(recover_settle_ms, "settle time after a GPU reset, ms (at most 1000)");
 
+/* Send InitBuffer before every TA job (0: only before a set's first, and after a reset) */
 static bool init_every = true;
-module_param(init_every, bool, 0644);
+module_param(init_every, bool, 0444);
 
 /* Parameter heap size in 128K blocks */
 static unsigned int rn_blocks = 64;
 module_param(rn_blocks, uint, 0444);
 
 /*
- * Renders in the firmware at once. With 2 the next render's TA job runs
- * while the previous one's 3D job does, and its 3D job finds its barrier
- * already open. Compute jobs always run alone.
- */
-/*
  * Out of parameter heap the firmware stops the TA unit and polls the block
  * control for more blocks. 1: a job that times out gets more blocks instead
  * of wedging the GPU.
  */
 static unsigned int heap_grow = 1;
-module_param(heap_grow, uint, 0644);
+module_param(heap_grow, uint, 0444);
 /* TA command +0x550: ask the host (event 7) before a partial render */
 static unsigned int sync_grow = 1;
-module_param(sync_grow, uint, 0644);
+module_param(sync_grow, uint, 0444);
 /*
  * Buffer manager counters +0 and +0x14: while they differ the firmware waits
- * for an older scene to free pages instead of asking for more (0xac64).
+ * for an older scene to free pages instead of asking for more.
  * 1: +0 = +0x14 before every TA job, 2: +0 = +0x14 + 1.
  */
 static unsigned int ctr_fix = 1;
-module_param(ctr_fix, uint, 0644);
-/* experiment: level the counters of a stalled TA job in the timeout handler */
+module_param(ctr_fix, uint, 0444);
+/* debugging aid: level the counters of a stalled TA job in the timeout handler */
 static unsigned int stall_fix;
-module_param(stall_fix, uint, 0644);
+module_param(stall_fix, uint, 0444);
 
 /* 2: two compute jobs in the firmware's queue at once, see agx_fw_credits() */
 static unsigned int cp_pipeline = 2;
 module_param(cp_pipeline, uint, 0444);
 
+/*
+ * Renders in the firmware at once. With 2 the next render's TA job runs
+ * while the previous one's 3D job does, and its 3D job finds its barrier
+ * already open. Compute jobs never overlap renders.
+ */
 static unsigned int pipeline = 1;
-module_param(pipeline, uint, 0644);
+module_param(pipeline, uint, 0444);
 
 /*
  * The firmware maps the chunk through the mem-desc table, uncached with
- * flags 1 and cached with flags 3 (FUN at 0x25618: 0x41b or 0x11b plus an
- * invalidate). Uncached memory is coherent with this side but every access
- * of the firmware's CPU goes to RAM. The top AGX_PRIV_SIZE of the chunk is
- * mapped cached and holds the classes set here: 1 RegionC, 2 hwdata A and B,
- * 4 queue bookkeeping, 8 job commands, 16 buffer manager, 32 microsequences,
- * 64 event control, 128 job scratch.
+ * flags 1 and cached with flags 3 (the firmware's mapping code uses 0x41b
+ * or 0x11b plus an invalidate). Uncached memory is coherent with this side
+ * but every access of the firmware's CPU goes to RAM. The top AGX_PRIV_SIZE
+ * of the chunk is mapped cached and holds the classes set here: 1 RegionC,
+ * 2 hwdata A and B, 4 queue bookkeeping, 8 job commands, 16 buffer manager,
+ * 32 microsequences, 64 event control, 128 job scratch.
  */
 static unsigned int cached;
 module_param(cached, uint, 0444);
@@ -174,32 +188,41 @@ module_param(cached, uint, 0444);
 #define CL_SCRATCH	128
 
 /*
- * The run message's last word, Asahi's is_new: 1 sets it on every kick, as
- * this driver always did, 0 only on a queue's first.
- */
-/*
- * RUN523: with two renders of one context in the firmware at once, Chrome's
- * video frames showed smeared texture coordinates every few frames (YouTube,
- * ~1 frame a second; none with agx.pipeline=1 or ASAHI_MESA_DEBUG=sync). 1 keeps
- * a render's TA job back until the older render of the same context is done;
- * renders of different contexts still overlap.
+ * 1: every bind asks the firmware for a TLB flush of the context (the whole
+ * context, unless agx.flush_levels=1). 0: binds where nothing was mapped
+ * flush nothing, the TLB holds no entry for those pages; a flush asked for
+ * while a render of the same context runs made that render draw a few
+ * garbage tiles.
  */
 unsigned int agx_bind_flush = 1;
-module_param_named(bind_flush, agx_bind_flush, uint, 0644);
+module_param_named(bind_flush, agx_bind_flush, uint, 0444);
 
 /*
- * RUN523: microseconds a render's TA job stays back after the TA job of the
- * older render of the same context was seen done, which is when the firmware
- * starts that render's 3D job. 0: both go at once.
+ * Microseconds a render's TA job stays back after the TA job of the older
+ * render of the same context was seen done, which is when the firmware
+ * starts that render's 3D job. 0: both go at once. At most PIPE_GAP_MAX_US.
  */
+#define PIPE_GAP_MAX_US		10000U
 static unsigned int pipe_gap_us;
 module_param(pipe_gap_us, uint, 0644);
 
+/*
+ * With two renders of one context in the firmware at once, video frames in
+ * a browser showed smeared texture coordinates every few frames (none with
+ * agx.pipeline=1 or ASAHI_MESA_DEBUG=sync). 1 keeps a render's TA job back
+ * until the older render of the same context is done, 2 only while a TLB
+ * flush is pending for the context; renders of different contexts still
+ * overlap. See agx_same_ctx_waits().
+ */
 static unsigned int pipe_same;
 module_param(pipe_same, uint, 0644);
 
+/*
+ * The run message's last word, Asahi's is_new: 1 sets it on every kick, as
+ * this driver always did, 0 only on a queue's first.
+ */
 static unsigned int kick_new = 1;
-module_param(kick_new, uint, 0644);
+module_param(kick_new, uint, 0444);
 
 /* KTrace categories at boot, 0xff for all (the ring then wraps in milliseconds) */
 static unsigned int ktrace = 1;
@@ -234,7 +257,7 @@ module_param(ktrace, uint, 0444);
 /*
  * Render stamps count up by 0x100 per job, as Apple's do: bits 14:8 are the
  * job's slot in the firmware's table for its event, which must come in
- * order (FUN_0001d8d8), and a barrier waits while target - stamp is
+ * order, and a barrier waits while target - stamp is
  * positive as a signed int.
  */
 #define STAMP_STEP		0x100
@@ -301,14 +324,7 @@ static u32 fw_off(u64 va)
 	return va - AGX_CHUNK_VA;
 }
 
-/*
- * Init block per FUN_00025954. Region layout follows m1n1's G13 InitData
- * where the G11 firmware matches it.
- */
-/*
- * Power limits in pstate * 100, the controller's output scale and the highest
- * pstate, see the comments in the hwdata setup below.
- */
+/* Idle power-off, see idle_off above */
 static void agx_write_idle_off(struct agx_device *agx)
 {
 	/* latched once, at boot: the delay, and the switch off */
@@ -316,6 +332,12 @@ static void agx_write_idle_off(struct agx_device *agx)
 	put32(agx, agx->C + 0x34, 0);
 }
 
+/*
+ * Power limits in pstate * 100 (hwdata A, then RegionC ones at offsets above
+ * 0x2000), the utilization controller's output scale (top - 1) * 100 / 95 per
+ * top pstate, and the highest pstate, which the DVFS loop walks down from.
+ * See the comments in the hwdata setup below.
+ */
 static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb)
 {
 	static const u16 lim[] = {
@@ -333,6 +355,10 @@ static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb)
 	put32(agx, hb + 0xa6c, top);
 }
 
+/*
+ * Init block as the firmware reads it. Region layout follows m1n1's G13 InitData
+ * where the G11 firmware matches it.
+ */
 static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_t table_pa)
 {
 	static const u32 rings[NR_CHANNELS] = {
@@ -355,12 +381,8 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	static const u32 mhz[] = { 0, 316, 456, 612, 740, 900, 1098 };
 	static const u32 mv[] = { 400, 609, 675, 734, 790, 859, 965 };
 	static const u32 mv_sram[] = { 400, 728, 737, 787, 850, 925, 1046 };
-	/* hwdata A power limits, then RegionC ones (offsets above 0x2000) */
-	static const u16 limits[] = {
-		0x6d4, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
-	};
 	/*
-	 * Utilization controller (FUN_000123d8), offset and value. The ADT's
+	 * Utilization controller, offset and value. The ADT's
 	 * sgx gpu-perf-* values: filter time constants 5 and 50 periods, gains
 	 * 0.197 and 6.85 (it only has the second set, so both use it). Its 95%
 	 * target ramped too late and Plasma stuttered; 75% felt as smooth as
@@ -376,17 +398,13 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		{ 0x7c8, 0x42be0000 },			/* output clamp, 95.0 */
 		{ 0x7e0, 100 },				/* base, pstate 1 */
 	};
-	/* Output to pstate * 100 scale, (top - 1) * 100 / 95, per top pstate */
-	static const u32 perf_k[] = {
-		0, 0, 0x3f86bca2, 0x4006bca2, 0x404a1af3, 0x4086bca2, 0x40a86bca,
-	};
 	/* page size, PA shift, index shift, entries, table size, valid, PA mask, index mask */
 	static const struct { u8 esz, pas, pas2, ish; u16 n; u16 valid; u64 pam, im; } lv[] = {
 		{ 4, 4, 12, 30, 0x1000, 1, 0xfffffff0, 0xffc0000000 },
 		{ 8, 10, 10, 21, 0x800, 1, 0xfffffffc00, 0x3fe00000 },
 		{ 8, 12, 12, 14, 0x200, 1, 0xfffffff000, 0x1fc000 },
 	};
-	u32 B, C, st, hb, ha, ttbr, top;
+	u32 B, C, st, hb, ha, ttbr;
 	int i, j;
 
 	B = agx->B = agx_alloc(agx, 0x8000, 0x4000);	/* RegionB */
@@ -422,7 +440,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put64(agx, hb + 0x6b0, 0x20000);
 	put32(agx, hb + 0x6b8, 1);
 	/*
-	 * The firmware maps the others only when the PA is set (FUN_00028ad0)
+	 * The firmware maps the others only when the PA is set
 	 * but uses them anyway, so point them at scratch RAM.
 	 */
 	for (i = 0; i < ARRAY_SIZE(scratch_maps); i++) {
@@ -440,22 +458,17 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put32(agx, hb + 0x988, 16000 * 24);
 	put32(agx, ha + 4, 16000 * 24);
 	/*
-	 * Power limits in pstate * 100; FUN_00013190 takes the lowest. Below
+	 * Power limits in pstate * 100; the firmware takes the lowest. Below
 	 * 100 the firmware duty-cycles the GPU and at 0 parks every job.
 	 * +0x770 pins the thermal and PPM limit. +0x820 is not a limit: when
 	 * set, the utilization controller uses it as the demand, which held
-	 * the GPU at the top pstate even when idle.
+	 * the GPU at the top pstate even when idle. See agx_write_pstate().
 	 */
-	top = clamp(max_pstate, 1U, (u32)ARRAY_SIZE(mhz) - 1);
-	(void)top;
-	(void)perf_k;
-	(void)limits;
 	for (i = 0; i < ARRAY_SIZE(perf); i++)
 		put32(agx, ha + perf[i].off, perf[i].val);
 	agx_write_pstate(agx, ha, hb);
 	pstate_ha = ha;
 	pstate_hb = hb;
-	pstate_agx = agx;
 	/* VA bases; power-up loads +0x18 into RGX 0x10000. */
 	put64(agx, hb, 0x1400000000);
 	put64(agx, hb + 8, 0xffc00000);
@@ -463,7 +476,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put64(agx, hb + 0x18, AGX_USC_BASE);
 	put64(agx, hb + 0x20, 0x18ffff8000);
 	/*
-	 * Unit masks for TA, 3D and CP, copied by FUN_000157b4. At 0 the
+	 * Unit masks for TA, 3D and CP, copied by the firmware at power-up. At 0 the
 	 * scheduler never finds a free unit.
 	 */
 	put32(agx, hb + 0x16d0, 3);
@@ -479,7 +492,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 
 	/*
 	 * Per-context TLB generations, page catalogues, and the contexts
-	 * FUN_00026338 loads at every power-up.
+	 * the firmware loads at every power-up.
 	 */
 	agx->gen = agx_alloc(agx, 0x100, 0x100);
 	put64(agx, C + 0x9150, fw_va(agx->gen));
@@ -500,7 +513,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	}
 	/*
 	 * Parameter manager free list descriptors, 16 bytes per buffer manager
-	 * slot. Power-up loads the GPU address into RGX 0x14430 (FUN_0000f72c);
+	 * slot. Power-up loads the GPU address into RGX 0x14430;
 	 * the firmware fills entries through its own address.
 	 */
 	i = agx_alloc(agx, 0x1000, 0x1000);
@@ -516,7 +529,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put32(agx, C + 0xb1cc, 1);
 	/*
 	 * While a barrier waits, the scheduler only looks again when a channel
-	 * has a new message, unless this is set (FUN_000075fc, FUN_0000e048).
+	 * has a new message, unless this is set.
 	 */
 	put32(agx, C + 0x8970, 1);
 	agx_write_idle_off(agx);
@@ -536,7 +549,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put_unaligned_le64(fw_va(B), init + 3 * 8);
 	put_unaligned_le64(fw_va(C), init + 4 * 8);
 	put_unaligned_le64(fw_va(st), init + 5 * 8);
-	/* MMU format for the firmware's own walks (FUN_00026744) */
+	/* MMU format for the firmware's own walks */
 	put_unaligned_le16(0x4000, init + 0x30);
 	*(u8 *)(init + 0x32) = 14;
 	*(u8 *)(init + 0x33) = ARRAY_SIZE(lv);
@@ -561,7 +574,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
  * Event, KTrace and statistics: mark everything read, so the rings never
  * fill. With the statistics ring full (the firmware adds an entry every
  * 16 ms while the GPU is on) every further entry costs a message to the
- * host, 60 interrupts a second with nothing to do (RUN534).
+ * host, 60 interrupts a second with nothing to do.
  */
 static void agx_drain(struct agx_device *agx)
 {
@@ -671,7 +684,7 @@ static void agx_power_hold(struct agx_device *agx)
 
 static void agx_idle_off_work(struct work_struct *work)
 {
-	struct agx_device *agx = pstate_agx;
+	struct agx_device *agx = READ_ONCE(pstate_agx);
 	bool busy = false;
 	u32 i;
 
@@ -692,8 +705,8 @@ static void agx_idle_off_work(struct work_struct *work)
 
 /*
  * The run message is {type, info, head, event, flush} on the queue's
- * channel: FUN_000075fc stores head at info+0x28 and FUN_0001fb60 runs the
- * ring up to it. Both rings hold RING_SIZE entries.
+ * channel: the firmware stores head at info+0x28 and runs the ring up to
+ * it. Both rings hold RING_SIZE entries.
  */
 static void agx_kick(struct agx_device *agx, struct agx_fwq *q, u32 ch, u32 ev)
 {
@@ -738,13 +751,14 @@ static void agx_fly(struct agx_device *agx, u32 i, struct dma_fence *fence, u32 
 	agx->fl[i].value = value;
 	agx->fl[i].ts_end = agx->ts_next;
 	agx->fl[i].seq = agx->fence_seqno;
+	agx->fl[i].lost = false;
 	spin_unlock_irq(&agx->fence_lock);
 }
 
 /*
  * A compute command in MMU context ctx that runs the CDM control stream at
  * GPU VA stream. args is a zeroed scratch page mapped in that context, for
- * RGX 0x14020. Microsequence as the kext builds it (FUN_fffffff0084d0f08):
+ * RGX 0x14020. Microsequence as Apple's driver builds it:
  * StartCompute, wait for the CDM interrupt, finalize, end, which writes
  * DONE_STAMP and raises event EV.
  *
@@ -851,8 +865,8 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
  * render owns until its 3D job ends: a buffer manager (its heap is outside
  * the chunk) in the firmware slot of the set's number, and
  * tiling buffers sized for the largest target, in the chunk, which every
- * context maps at AGX_CHUNK_GVA. Layouts: kext FUN_fffffff0084d22c8 (TA registers),
- * FUN_fffffff0084cd07c (3D registers), firmware FUN_00017018 (microsequence).
+ * context maps at AGX_CHUNK_GVA. The TA and 3D register layouts follow Apple's
+ * driver, the microsequence the firmware.
  */
 #define RN_MAX		8192
 /*
@@ -875,7 +889,7 @@ struct rn_tiling {
 };
 
 /*
- * G11 tiling parameters, kext AGXRenderTargetMemoryG11 (FUN_fffffff0084d1ce0),
+ * G11 tiling parameters as Apple's driver computes them,
  * 32x32 pixel tiles: rgn is the region headers per layer in dwords (5 per
  * macrotile utile), rgn_pages and tpc_pages the region array and the TPC
  * per layer in 4K pages (0x50 and 0x80 bytes per macrotile utile).
@@ -914,6 +928,9 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	 * while a job waits for memory.
 	 */
 	bctl = agx_alloc(agx, 0x40, 0x40);
+	/* Out of chunk: agx_alloc() returned 0; do not write over RegionB. */
+	if (agx->off > AGX_CHUNK_SIZE)
+		return -ENOMEM;
 	rs->blist = blist;
 	rs->bctl = bctl;
 	rs->blocks = RN_BLOCKS;
@@ -945,7 +962,7 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	put32(agx, bmd + 0x2c, RN_MAX_BLOCKS);
 	put64(agx, bmd + 0x38, gva(blist));
 	put64(agx, bmd + 0x40, fw_va(bctl));
-	/* G11 kext (FUN_fffffff0084df7dc): +0x48 -1, +0x58 the page size */
+	/* as Apple's G11 driver sets it: +0x48 -1, +0x58 the page size */
 	put32(agx, bmd + 0x48, -1);
 	put32(agx, bmd + 0x58, SZ_16K);
 	put64(agx, bmd + 0x64, fw_va(agx_alloc(agx, 0x40, 0x40)));
@@ -957,7 +974,7 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 	 * Buffer manager slot 0, which is Asahi's Scene too: PM state buffers
 	 * at +0xa0..+0xb0, stats at +0xbc (zeroed at every 3D retire).
 	 */
-	/* MTileArray, MList and VHeap table (kext "Parameter Scene Allocations") */
+	/* MTileArray, MList and VHeap table (the parameter scene allocations) */
 	put64(agx, bms + 0xa0, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
 	put64(agx, bms + 0xa8, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
 	put64(agx, bms + 0xb0, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
@@ -967,7 +984,7 @@ static int agx_render_set_init(struct agx_device *agx, struct agx_rn_set *rs)
 
 /*
  * Append blocks to a set's heap. The firmware takes them when the block
- * control names more than it has (0x23154), also for a TA unit it stopped.
+ * control names more than it has, also for a TA unit it stopped.
  */
 static u32 agx_heap_grow(struct agx_device *agx, struct agx_rn_set *rs, u32 want)
 {
@@ -1017,15 +1034,16 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 }
 
 /*
- * The firmware halted (FUN_0000b2b8): on an MMU fault or a hung unit it
+ * The firmware halted: on an MMU fault or a hung unit it
  * records the culprit in the fault info (+0 2 for a fault, 1 for a hang;
  * +0x34 the stage), sends event 4, counts the halt at status +0x10, sets
  * "halted" at +0x20 and waits for "resume" at +0x30. Then it resets the GPU,
  * drops the jobs in its units, clears the fault info and goes on with the
  * queues. The status block is G13's FwStatus, 0x10 further down.
  *
- * Every job in flight gets an error: the reset loses them all. The render
- * sets' buffers are set up again with the next job.
+ * Every job in flight gets an error and is marked lost: the reset loses
+ * them all, and agx_fw_timeout() fails those whose stamp never lands. The
+ * render sets' buffers are set up again with the next job.
  */
 static bool agx_recover(struct agx_device *agx, bool event);
 static void agx_pending(struct agx_device *agx);
@@ -1044,7 +1062,7 @@ static bool agx_recover(struct agx_device *agx, bool event)
 		return false;
 	}
 	fs = readq(agx->rgx + RGX_MMU_FAULT_STATUS);
-	dev_err(agx->dev, "at halt: fault info %u %u %u %u, power cycle %u, idle switch %d\n",
+	dev_err_ratelimited(agx->dev, "at halt: fault info %u %u %u %u, power cycle %u, idle switch %d\n",
 		get32(agx, fi + 0x24), get32(agx, fi + 0x28), get32(agx, fi + 0x2c), get32(agx, fi + 0x30),
 		idle_cycles, idle_on);
 	if (!READ_ONCE(recover)) {
@@ -1052,16 +1070,23 @@ static bool agx_recover(struct agx_device *agx, bool event)
 		mutex_unlock(&agx->rec_lock);
 		return false;
 	}
+	/*
+	 * Nothing may go into the queues until the reset is through: the
+	 * dropped job's stamp comes before the firmware clears its unit
+	 * tables, and a command pushed in between is lost. Taken before the
+	 * jobs are marked, so that every job pushed into the halted firmware
+	 * is marked lost.
+	 */
+	mutex_lock(&agx->q_lock);
 	spin_lock_irq(&agx->fence_lock);
 	for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++) {
 		if (agx->fl[i].fence) {
 			dma_fence_set_error(agx->fl[i].fence, -EIO);
+			agx->fl[i].lost = true;
 			n++;
 		}
 	}
 	spin_unlock_irq(&agx->fence_lock);
-	for (i = 0; i < AGX_RN_SETS; i++)
-		agx->rn.set[i].inited = false;
 	agx->faults++;
 	agx->recovered = jiffies;
 	dev_err_ratelimited(agx->dev,
@@ -1070,12 +1095,8 @@ static bool agx_recover(struct agx_device *agx, bool event)
 		get32(agx, fi + 0x1c), get32(agx, fi + 0x24), get32(agx, fi + 0x2c),
 		get32(agx, fi + 0x34), n, fs, (fs >> 24) & ~0x3fULL, (fs >> 16) & 0x3f,
 		(fs >> 8) & 0xff, fs & BIT(4) ? "read" : "write");
-	/*
-	 * Nothing may go into the queues until the reset is through: the
-	 * dropped job's stamp comes before the firmware clears its unit
-	 * tables, and a command pushed in between is lost.
-	 */
-	mutex_lock(&agx->q_lock);
+	for (i = 0; i < AGX_RN_SETS; i++)
+		agx->rn.set[i].inited = false;
 	put32(agx, st + 0x20, 0);
 	wmb();
 	put32(agx, st + 0x30, 1);
@@ -1094,7 +1115,7 @@ static bool agx_recover(struct agx_device *agx, bool event)
 			break;
 		usleep_range(500, 1000);
 	}
-	msleep(READ_ONCE(recover_settle_ms));
+	msleep(min(READ_ONCE(recover_settle_ms), RECOVER_SETTLE_MAX_MS));
 	mutex_unlock(&agx->q_lock);
 	if (i == 2000)
 		dev_err(agx->dev, "firmware did not finish the GPU reset\n");
@@ -1149,7 +1170,7 @@ static int agx_render_init(struct agx_device *agx)
 
 		/*
 		 * The firmware flushes its cache for a command's own structure
-		 * when it takes it off the ring (FUN at 0x1f640: 0x5e0 bytes
+		 * when it takes it off the ring (0x5e0 bytes
 		 * for a TA job, 0x940 for a 3D one), so those can sit in the
 		 * cached part. Event control and microsequence stay outside.
 		 */
@@ -1241,7 +1262,7 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 	put64(agx, cmd + 0x24, fw_va(bmd));
 	put64(agx, cmd + 0x2c, fw_va(bms));
 	put64(agx, evc, fw_va(sc + 8));
-	/* stamp record {target, ?, value, event}, retired by FUN_0000d704 */
+	/* stamp record {target, ?, value, event}, retired by the firmware */
 	put64(agx, cmd + 0x560, fw_va(rs->stamps));
 	put64(agx, cmd + 0x568, fw_va(rs->stamps));
 	put32(agx, cmd + 0x570, rs->ta_stamp);
@@ -1275,7 +1296,7 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 	put64(agx, fin + 0x2c, fw_va(cmd + 0x488));
 	put32(agx, fin + 0x38, EV_TA + n);
 	/*
-	 * The event control counter: FUN_0000d704 unlinks the event control
+	 * The event control counter: the firmware unlinks the event control
 	 * from the queue's list once it equals evc+0xc (1 after job start)
 	 * and only then may the structures be reused.
 	 */
@@ -1289,7 +1310,7 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 	/*
 	 * The render's 3D job, by event slot and stamp value (Asahi's
 	 * fragment_stamp_slot/value): a TA job that fills the heap marks that
-	 * job for a partial render (firmware 0xad5c, 0xae48).
+	 * job for a partial render.
 	 */
 	put32(agx, cmd + 0x480, EV_3D + n);
 	put32(agx, cmd + 0x550, !!READ_ONCE(sync_grow));
@@ -1330,7 +1351,7 @@ static void rn_frag(struct agx_device *agx, struct agx_rn_set *rs,
 		/* utiles per macrotile, G13 JobParameters2 +0x20 */
 		t->tpm_y * 32 / r->utile_height_px | t->tpm_x * 32 / r->utile_width_px << 16,
 		tib, r->isp_bgobjdepth, r->isp_bgobjvals,
-		/* kext constants 0xfffffff0070cd8a0 */
+		/* constants as Apple's driver writes them */
 		0x1f, 0, 0, 1, 0,
 	};
 
@@ -1438,7 +1459,7 @@ static void agx_pending(struct agx_device *agx)
 		bool older = READ_ONCE(agx->fl[n ^ 1].fence) && agx->fl[n ^ 1].seq < agx->fl[n].seq;
 
 		bool o_ta = older && !o->pend_ta && (s32)(get32(agx, o->stamps) - o->ta_stamp) >= 0;
-		u32 gap = READ_ONCE(pipe_gap_us);
+		u32 gap = min(READ_ONCE(pipe_gap_us), PIPE_GAP_MAX_US);
 		s64 since;
 
 		if (!READ_ONCE(agx->fl[n].fence))
@@ -1553,9 +1574,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	/*
 	 * Barrier {4, u64 stamp, target, event slot waited on, this queue's next
 	 * stamp, uuid, type}: the stamp's bits 14:8 pick the job slot on each
-	 * side (FUN_0001fb60). Type 0 links the jobs in the firmware's DAG,
+	 * side. Type 0 links the jobs in the firmware's DAG,
 	 * which never released the 3D job. Other types have the scheduler poll
-	 * the stamp before starting the job (FUN_0001def8), see RegionC +0x8970.
+	 * the stamp before starting the job, see RegionC +0x8970.
 	 */
 	memset(agx->buf + bar, 0, 0x40);
 	put32(agx, bar, 4);
@@ -1656,6 +1677,19 @@ static void agx_dump_trace(struct agx_device *agx)
 	}
 }
 
+/* Is a job in flight that a firmware reset dropped (agx_recover())? */
+static bool agx_any_lost(struct agx_device *agx)
+{
+	bool lost = false;
+	u32 i;
+
+	spin_lock_irq(&agx->fence_lock);
+	for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++)
+		lost |= agx->fl[i].fence && agx->fl[i].lost;
+	spin_unlock_irq(&agx->fence_lock);
+	return lost;
+}
+
 void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
@@ -1668,11 +1702,12 @@ void agx_fw_timeout(struct agx_device *agx)
 	}
 	/*
 	 * Halted without an event seen, or a job the reset lost without a
-	 * stamp: wait for the firmware, then fail what is left without
-	 * giving up the GPU.
+	 * stamp: wait for the firmware, then fail the jobs that were in flight
+	 * at the halt without giving up the GPU. Jobs started after the reset
+	 * are left alone: the firmware may still be running them, and failing
+	 * them would hand their memory back while the GPU uses it.
 	 */
-	if (agx_recover(agx, false) ||
-	    (agx->faults && time_before(jiffies, agx->recovered + 10 * HZ))) {
+	if (agx_recover(agx, false) || agx_any_lost(agx)) {
 		u32 fi = agx->fault_info, st = agx->fwst, left = 0, k;
 
 		for (i = 0; i < 200 && (get32(agx, st + 0x30) || get32(agx, fi)); i++)
@@ -1683,10 +1718,7 @@ void agx_fw_timeout(struct agx_device *agx)
 			mutex_lock(&agx->q_lock);
 			agx_pending(agx);
 			mutex_unlock(&agx->q_lock);
-			for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++)
-				if (READ_ONCE(agx->fl[i].fence))
-					break;
-			if (i == AGX_RN_SETS + AGX_CP_SETS)
+			if (!agx_any_lost(agx))
 				return;
 			msleep(10);
 		}
@@ -1698,16 +1730,18 @@ void agx_fw_timeout(struct agx_device *agx)
 					 get32(agx, st + 0x10), get32(agx, fi));
 		agx_dump_trace(agx);
 		mutex_lock(&agx->q_lock);
-		agx->cp_pend = 0;
+		if (agx->cp_pend && agx->fl[agx->cp_pend_fl].lost)
+			agx->cp_pend = 0;
 		for (i = 0; i < AGX_RN_SETS; i++)
-			agx->rn.set[i].pend_ta = agx->rn.set[i].pend_frag = false;
+			if (agx->fl[i].lost)
+				agx->rn.set[i].pend_ta = agx->rn.set[i].pend_frag = false;
 		mutex_unlock(&agx->q_lock);
 		for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++) {
 			spin_lock_irq(&agx->fence_lock);
-			fence = agx->fl[i].fence;
-			agx->fl[i].fence = NULL;
-			agx->fl[i].ts_end = NULL;
+			fence = agx->fl[i].lost ? agx->fl[i].fence : NULL;
 			if (fence) {
+				agx->fl[i].fence = NULL;
+				agx->fl[i].ts_end = NULL;
 				dma_fence_set_error(fence, -EIO);
 				dma_fence_signal_locked(fence);
 				left++;
@@ -1929,11 +1963,24 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	dev_info(dev, "step: endpoints up, building init block\n");
 	msleep(300);
 
-	init = dmam_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
-	table = dmam_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
-	buf = dmam_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
-	if (!init || !table || !buf)
+	/*
+	 * Not device managed: once the firmware and agx_recv() may see these,
+	 * they must outlive a failed probe (the RTKit instance is torn down
+	 * after devm memory allocated later, and the firmware keeps running).
+	 * They are only freed here, before anyone knows them.
+	 */
+	init = dma_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
+	table = dma_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
+	buf = dma_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
+	if (!init || !table || !buf) {
+		if (init)
+			dma_free_coherent(dev, SZ_16K, init, init_pa);
+		if (table)
+			dma_free_coherent(dev, SZ_16K, table, table_pa);
+		if (buf)
+			dma_free_coherent(dev, AGX_CHUNK_SIZE, buf, agx->pa);
 		return -ENOMEM;
+	}
 	agx->buf = buf;
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->grow_lock);
@@ -1947,7 +1994,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	wmb();
 	WRITE_ONCE(agx->ready, true);
 	if (stop_before_init) {
-		dev_info(dev, "stopping before the init block (agx.stop_before_init)\n");
+		dev_info(dev, "stopping before the init block (agx.stop_before_init), its memory stays allocated\n");
 		return -ECANCELED;
 	}
 	dev_info(dev, "step: sending init block\n");
@@ -1993,7 +2040,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 }
 
 /*
- * After a page table change. FUN_00026514 compares each context's
+ * After a page table change. The firmware compares each context's
  * generation with its own copy (RegionB+0x1b0) before the context's next
  * job, flushes the TLB if they differ and copies ours over; bits 31:22 ask
  * for the full flush. Starting from its copy keeps them different however
@@ -2008,16 +2055,16 @@ void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx)
 
 /*
  * After pages were added where nothing was mapped. The firmware's flush
- * (0x259b0, 0x25ad4) has three kinds, by the highest field of the generation
+ * has three kinds, by the highest field of the generation
  * that differs from its copy: bits 31:22 the whole context, 21:12 and 11:0
  * less. The whole-context kind, asked for while a render of that context is
- * running, makes that render draw garbage (RUN523: Chrome video frames with
- * smeared texture coordinates), so ask only for the level that changed:
+ * running, makes that render draw garbage (smeared texture coordinates in
+ * browser video frames), so ask only for the level that changed:
  * 1 a page catalogue entry, 2 a page directory entry, 3 page table entries.
  * agx.flush_levels=0: always the whole context, as before.
  */
 unsigned int agx_flush_levels;
-module_param_named(flush_levels, agx_flush_levels, uint, 0644);
+module_param_named(flush_levels, agx_flush_levels, uint, 0444);
 
 void agx_fw_flush_tlb_level(struct agx_device *agx, u32 ctx, int level)
 {
@@ -2044,4 +2091,31 @@ void agx_gap_init(struct agx_device *agx)
 {
 	INIT_WORK(&agx->gap_work, agx_gap_work);
 	hrtimer_setup(&agx->gap_timer, agx_gap_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+}
+
+/* The device the module parameter callbacks and the idle work act on, or NULL */
+void agx_fw_set_instance(struct agx_device *agx)
+{
+	WRITE_ONCE(pstate_agx, agx);
+}
+
+/*
+ * System sleep, with the scheduler stopped: no idle power-off message and no
+ * delayed push while the system suspends. The GPU stays on (see agx_suspend()).
+ */
+void agx_fw_suspend(struct agx_device *agx)
+{
+	cancel_delayed_work_sync(&idle_off_dwork);
+	hrtimer_cancel(&agx->gap_timer);
+	cancel_work_sync(&agx->gap_work);
+}
+
+void agx_fw_resume(struct agx_device *agx)
+{
+	/* a render held back by pipe_gap_us is pushed by agx_pending() */
+	if (READ_ONCE(pipe_gap_us))
+		queue_work(system_highpri_wq, &agx->gap_work);
+	if (READ_ONCE(idle_off))
+		mod_delayed_work(system_wq, &idle_off_dwork,
+				 msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
 }

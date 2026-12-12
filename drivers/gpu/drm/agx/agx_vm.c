@@ -113,6 +113,15 @@ static int agx_set_pte(struct agx_vm *vm, u64 va, u64 pte)
 /*
  * The whole chunk at AGX_CHUNK_GVA in every context, for structures the
  * firmware and the parameter manager both read. User VMs end below it.
+ *
+ * SECURITY: this mapping is writable and present in user contexts too.
+ * User space cannot bind there, but a shader can still load and store at
+ * these addresses, and the chunk holds every context's page catalogue, the
+ * firmware's control structures and the parameter heap's block lists, which
+ * hold physical addresses. Any client that can submit GPU work can therefore
+ * reach all physical memory. Until only the buffers the GPU needs in a user
+ * context are mapped there (read only where possible), this driver must not
+ * be exposed to untrusted users.
  */
 int agx_vm_map_chunk(struct agx_device *agx)
 {
@@ -381,7 +390,7 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 	m->range = range;
 	list_add(&m->node, &vm->mappings);
 	/*
-	 * RUN523: pages added where nothing was mapped need no flush, the TLB
+	 * Pages added where nothing was mapped need no flush, the TLB
 	 * holds no entry for them. The firmware flushes as it starts the
 	 * context's next job, and a render of the same context that is still
 	 * running then draws garbage for a few tiles (agx.bind_flush=1: as before).

@@ -773,11 +773,13 @@ static void agx_sched_fini(void *sched)
 }
 
 /*
- * J417 bring-up: with agx.autostart=0 nothing is touched at boot. Set it to 1
- * and bind the device by hand to start the firmware, once per boot.
+ * Bring-up aid: with agx.autostart=0 on the command line the GPU is not
+ * touched at all. The firmware cannot be started a second time, so there is
+ * no way to bind the device later in that boot.
  */
-static bool autostart;
-module_param(autostart, bool, 0644);
+static bool autostart = true;
+module_param(autostart, bool, 0444);
+MODULE_PARM_DESC(autostart, "start the GPU at probe (0: leave it alone this boot)");
 
 static int agx_probe(struct platform_device *pdev)
 {
@@ -824,7 +826,7 @@ static int agx_probe(struct platform_device *pdev)
 	/* Page directories hold 512 u64s, page tables 128. */
 	/*
 	 * 16K aligned, as the firmware maps each table page into its own MMU
-	 * when it walks a context (FUN_00026744).
+	 * when it walks a context.
 	 */
 	agx->pd_pool = dmam_pool_create("agx-pd", dev, 0x1000, AGX_PAGE, 0);
 	agx->pt_pool = dmam_pool_create("agx-pt", dev, 0x400, AGX_PAGE, 0);
@@ -858,10 +860,15 @@ static int agx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, agx_sched_fini, &agx->sched);
 	if (ret)
 		return ret;
+	/* the module parameter callbacks and the idle work find the device here */
+	agx_fw_set_instance(agx);
 	ret = drm_dev_register(&agx->drm, 0);
-	if (!ret)
-		platform_set_drvdata(pdev, agx);
-	return ret;
+	if (ret) {
+		agx_fw_set_instance(NULL);
+		return ret;
+	}
+	platform_set_drvdata(pdev, agx);
+	return 0;
 }
 
 /*
@@ -874,8 +881,10 @@ static int agx_suspend(struct device *dev)
 {
 	struct agx_device *agx = dev_get_drvdata(dev);
 
-	if (agx)
+	if (agx) {
 		drm_sched_wqueue_stop(&agx->sched);
+		agx_fw_suspend(agx);
+	}
 	device_set_wakeup_path(dev);
 	return 0;
 }
@@ -884,8 +893,10 @@ static int agx_resume(struct device *dev)
 {
 	struct agx_device *agx = dev_get_drvdata(dev);
 
-	if (agx)
+	if (agx) {
+		agx_fw_resume(agx);
 		drm_sched_wqueue_start(&agx->sched);
+	}
 	return 0;
 }
 
@@ -902,10 +913,21 @@ static struct platform_driver agx_driver = {
 		.name = "agx",
 		.of_match_table = agx_of_match,
 		.pm = pm_sleep_ptr(&agx_pm_ops),
+		/* The firmware cannot be restarted. */
+		.suppress_bind_attrs = true,
 	},
 	.probe = agx_probe,
 };
-module_platform_driver(agx_driver);
+
+/*
+ * No module_exit: there is no remove path, the firmware keeps running and
+ * cannot be started again, so the module stays loaded once it is.
+ */
+static int __init agx_init(void)
+{
+	return platform_driver_register(&agx_driver);
+}
+module_init(agx_init);
 
 MODULE_AUTHOR("kiki <kieran@lavato.net>");
 MODULE_DESCRIPTION("DRM driver for the Apple A12 GPU (AGX G11P)");
