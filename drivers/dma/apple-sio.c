@@ -12,7 +12,9 @@
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
@@ -800,6 +802,49 @@ badprop:
 	return dev_err_probe(sio->dev, err, "failed to read '%s'\n", propname);
 }
 
+/*
+ * On A12Z the firmware iBoot loaded, and the parameter blocks m1n1 adds, sit
+ * at IOVAs that differ from their physical addresses (0x200000 and up for the
+ * firmware). The IOMMU core only reserves such ranges, and the DART comes up
+ * with an empty table, so the coprocessor faults on its first instruction
+ * ("NO PMD FOR IOVA"). Map them before it is started.
+ */
+static int sio_map_reserved(struct device *dev)
+{
+	struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
+	struct of_phandle_iterator it;
+	int err;
+
+	if (!dom)
+		return 0;
+
+	of_for_each_phandle(&it, err, dev->of_node, "memory-region", NULL, 0) {
+		struct resource phys;
+		const __be32 *maps;
+		u64 iova, len;
+		int size;
+
+		if (of_address_to_resource(it.node, 0, &phys))
+			continue;
+		/* our phandle, then address and size, two cells each */
+		maps = of_get_property(it.node, "iommu-addresses", &size);
+		if (!maps || size < 5 * (int)sizeof(__be32) ||
+		    be32_to_cpup(maps) != dev->of_node->phandle)
+			continue;
+		iova = of_read_number(maps + 1, 2);
+		len = of_read_number(maps + 3, 2);
+		if (iova == phys.start || iommu_iova_to_phys(dom, iova))
+			continue;
+		err = iommu_map(dom, iova, phys.start, len,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (err) {
+			of_node_put(it.node);
+			return dev_err_probe(dev, err, "map %#llx\n", iova);
+		}
+	}
+	return 0;
+}
+
 static int sio_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -874,6 +919,10 @@ static int sio_probe(struct platform_device *pdev)
 		INIT_WORK(&siochan->terminate_wq, sio_terminate_work);
 		vchan_init(&siochan->vc, dma);
 	}
+
+	err = sio_map_reserved(&pdev->dev);
+	if (err)
+		return err;
 
 	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
 
