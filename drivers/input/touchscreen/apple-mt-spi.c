@@ -1161,12 +1161,62 @@ static int z2_read_packet(struct apple_mt *mt, bool *valid)
 
 	plen = get_unaligned_le16(mt->zrx + 2) - 2;
 	p = mt->zrx + 5;
-	if (!mt->input || plen < 4 || p[0] != Z2_FRAME_INPUT)
+	if (plen < 4 || p[0] != Z2_FRAME_INPUT) {
+		dev_dbg(mt->dev, "z2 frame type %#x len %u: %*ph\n", p[0], plen,
+			min_t(int, plen, 48), p);
+		return 0;
+	}
+	if (!mt->input)
 		return 0;
 	rlen = get_unaligned_le16(p + 2);
 	if (rlen != plen - 4 || !(p[1] & Z2_IFACE_GRAPE) || !rlen)
 		return 0;
 	z2_touches(mt, p + 4, rlen);
+	return 0;
+}
+
+/* Bytes the chip has waiting for a read, from the header every answer starts with. */
+static int z2_pending(struct apple_mt *mt)
+{
+	int ret = z2_cmd(mt, Z2_CMD_LAST, 0, "poll", true);
+
+	if (ret)
+		return ret;
+	if (mt->zrx[0] != Z2_REPLY_INT)
+		return 0;
+	return get_unaligned_le16(mt->zrx + 1);
+}
+
+/*
+ * A finger on the glass while the chip starts queues a frame. Left there, the
+ * chip never raises its interrupt again, so fetch what comes for @ms.
+ */
+static int z2_drain(struct apple_mt *mt, unsigned int ms)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(ms);
+	unsigned int n = 0;
+	bool valid;
+	int ret, i;
+
+	do {
+		ret = z2_pending(mt);
+		if (ret < 0)
+			return ret;
+		for (i = 0; ret > 0 && i < 4; i++) {
+			ret = z2_read_packet(mt, &valid);
+			if (ret)
+				return ret;
+			if (valid) {
+				n++;
+				break;
+			}
+			ret = 1;
+		}
+		if (ms)
+			msleep(20);
+	} while (time_before(jiffies, end));
+	if (n)
+		dev_dbg(mt->dev, "z2 fetched %u frames while starting\n", n);
 	return 0;
 }
 
@@ -1218,7 +1268,9 @@ static int z2_init(struct apple_mt *mt)
 	if (!z2_report_info(mt, 0x73, &st, &len) && !st && len)
 		z2_read_report(mt, 0x73, len);
 
-	msleep(2260);
+	ret = z2_drain(mt, 2260);
+	if (ret)
+		return ret;
 
 	ret = z2_cmd(mt, Z2_CMD_WAKE, 0, "wake2", true);
 	if (ret)
@@ -1233,6 +1285,16 @@ static int z2_init(struct apple_mt *mt)
 		z2_write_report(mt, 0xbf, repbf, sizeof(repbf));
 	if (!z2_report_info(mt, 0xaf, &st, &len))
 		dev_dbg(mt->dev, "z2 report enable state %u (2 = on)\n", st);
+
+	ret = z2_drain(mt, 0);
+	if (!ret)
+		ret = z2_pending(mt);
+	if (ret < 0)
+		return ret;
+	if (ret) {
+		dev_warn(mt->dev, "z2 frame of %d bytes stuck, starting again\n", ret);
+		return -EAGAIN;
+	}
 
 	mt->z2_ready = true;
 	dev_info(mt->dev, "z2 runtime up\n");
