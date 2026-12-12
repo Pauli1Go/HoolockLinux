@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+config DRM_AGX
+	tristate "Apple A12 GPU (AGX G11P)"
+	depends on DRM && ARCH_APPLE && APPLE_RTKIT
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_SCHED
+	help
+	  Compute-only DRM driver for the GPU in the Apple A12 (T8020). It
+	  boots the GPU firmware and runs compute jobs through the Asahi uAPI.

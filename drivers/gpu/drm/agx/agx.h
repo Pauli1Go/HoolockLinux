@@ -1,0 +1,112 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+/*
+ * Apple A12 GPU (AGX G11P). The firmware's structures are described in the
+ * badapple docs/gpu.md; offsets in comments name the firmware functions they
+ * come from.
+ *
+ * Copyright (c) 2026 kiki <kieran@lavato.net>
+ */
+#ifndef __AGX_H__
+#define __AGX_H__
+
+#include <drm/drm_device.h>
+#include <drm/gpu_scheduler.h>
+#include <linux/dmapool.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+
+/* The firmware's view of the chunk, through the mem-desc table. */
+#define AGX_CHUNK_VA		0xffffffffc0000000ULL
+#define AGX_CHUNK_SIZE		SZ_8M
+/* The chunk again in every context's GPU VA space, see agx_vm_map_chunk(). */
+#define AGX_CHUNK_GVA		0x8000000000ULL
+
+/*
+ * GPU VAs. USC (shader) addresses are 32-bit offsets from AGX_USC_BASE,
+ * which the firmware loads into RGX 0x10000 at power-up for every context.
+ * VMs get MMU contexts from AGX_FIRST_CTX; lower ones belong to the
+ * firmware and the parameter manager.
+ */
+#define AGX_USC_BASE		0x1100000000ULL
+#define AGX_FIRST_CTX		16
+#define AGX_NR_CTX		64
+#define AGX_VM_START		SZ_16K
+#define AGX_VM_END		0x8000000000ULL
+#define AGX_PAGE		SZ_16K
+
+struct agx_vm;
+struct apple_rtkit;
+struct drm_asahi_cmd_render;
+struct asc_segment;
+struct drm_gem_object;
+
+struct agx_device {
+	struct drm_device drm;
+	struct device *dev;
+	struct apple_rtkit *rtk;
+	const struct asc_segment *segs;
+	int nsegs;
+	phys_addr_t sgx, fender;
+	void __iomem *rgx;		/* read only, for the MMU fault status */
+
+	/* Firmware structures, see agx_fw.c. */
+	void *buf;
+	dma_addr_t pa;
+	u32 off;
+	bool ready;
+	u32 B, C, stats_cp, gen, gen_fw;
+	u32 pc[AGX_NR_CTX];		/* page catalogue per context */
+	u32 chan_state[17], chan_ring[17];
+	struct agx_fwq { u32 info, ring, n; } cpq, taq, fragq;
+	u32 nr_cmds;
+	struct { u32 cmd, evc, useq, scratch; } slot[4];
+	/* Render: one job's commands and the buffer manager, see agx_fw_render(). */
+	struct {
+		u32 bmd, bms, init, barrier, ta, frag, scratch, tilemap, tpc, heapmeta,
+		    pre;
+		/* last stamp values, see agx_fw_render() */
+		u32 ta_stamp, frag_stamp;
+	} rn;
+	bool wedged;
+
+	/* One job runs at a time; its fence is signalled from agx_recv(). */
+	struct drm_gpu_scheduler sched;
+	spinlock_t fence_lock;
+	u64 fence_ctx, fence_seqno;
+	struct dma_fence *active;
+	u32 active_stamp, active_value;
+	u64 *ts_end;	/* the active job's end timestamp, written as it signals */
+
+	struct mutex ctx_lock;
+	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
+	struct dma_pool *pd_pool, *pt_pool;
+};
+
+#define to_agx(d) container_of(d, struct agx_device, drm)
+
+/* agx_fw.c */
+int agx_fw_init(struct agx_device *agx, void __iomem *asc);
+struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream);
+int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
+struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
+				const struct drm_asahi_cmd_render *r);
+void agx_fw_timeout(struct agx_device *agx);
+void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
+extern const struct apple_rtkit_ops agx_rtk_ops;
+
+/* agx_vm.c */
+int agx_vm_map_chunk(struct agx_device *agx);
+struct agx_vm *agx_vm_create(struct agx_device *agx, u64 kernel_start, u64 kernel_end);
+struct agx_vm *agx_vm_get(struct agx_vm *vm);
+void agx_vm_put(struct agx_vm *vm);
+int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 range,
+		u64 addr, bool write, bool single);
+int agx_vm_unbind(struct agx_vm *vm, u64 addr, u64 range);
+void agx_vm_unmap_object(struct agx_vm *vm, struct drm_gem_object *obj);
+struct agx_vm *agx_vm_job_start(struct agx_vm *vm);
+void agx_vm_job_end(struct agx_vm *vm);
+struct dma_fence *agx_vm_run(struct agx_vm *vm, u64 stream,
+			     const struct drm_asahi_cmd_render *render);
+
+#endif
