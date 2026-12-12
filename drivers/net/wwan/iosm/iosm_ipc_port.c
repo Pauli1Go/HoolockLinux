@@ -13,6 +13,9 @@ static int ipc_port_ctrl_start(struct wwan_port *port)
 	struct iosm_cdev *ipc_port = wwan_port_get_drvdata(port);
 	int ret = 0;
 
+	if (ipc_port->channel)	/* badapple: already opened by auto_open */
+		return 0;
+
 	ipc_port->channel = ipc_imem_sys_port_open(ipc_port->ipc_imem,
 						   ipc_port->chl_id,
 						   IPC_HP_CDEV_OPEN);
@@ -28,6 +31,7 @@ static void ipc_port_ctrl_stop(struct wwan_port *port)
 	struct iosm_cdev *ipc_port = wwan_port_get_drvdata(port);
 
 	ipc_imem_sys_port_close(ipc_port->ipc_imem, ipc_port->channel);
+	ipc_port->channel = NULL;
 }
 
 /* transfer control data to modem */

@@ -3,15 +3,25 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/seq_file.h>
 
 #include "iosm_ipc_chnl_cfg.h"
 #include "iosm_ipc_devlink.h"
 #include "iosm_ipc_flash.h"
 #include "iosm_ipc_imem.h"
+#include "iosm_ipc_imem_ops.h"
 #include "iosm_ipc_port.h"
 #include "iosm_ipc_trace.h"
 #include "iosm_ipc_debugfs.h"
+
+/*
+ * badapple: open every runtime pipe as soon as RUN starts, like Apple's
+ * kext (all pipes oc = 1), including RPC/ARI on 2/3.
+ */
+static bool auto_open;
+module_param(auto_open, bool, 0644);
 
 /* Check the wwan ips if it is valid with Channel as input. */
 static int ipc_imem_check_wwan_ips(struct ipc_mem_channel *chnl)
@@ -303,6 +313,14 @@ static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 	if (!skb)
 		return;
 
+	if (auto_open) {
+		char pfx[16];
+
+		snprintf(pfx, sizeof(pfx), "dl p%d: ", pipe->pipe_nr);
+		print_hex_dump(KERN_INFO, pfx, DUMP_PREFIX_OFFSET, 16, 1,
+			       skb->data, min_t(int, skb->len, 128), true);
+	}
+
 	/* An AT/control or IP packet is expected. */
 	switch (pipe->channel->ctype) {
 	case IPC_CTYPE_CTRL:
@@ -575,6 +593,8 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 		goto err_out;
 	}
 
+	if (!auto_open)
+		debugfs_lookup_and_remove(KBUILD_MODNAME "_boot", NULL);
 	if (test_and_clear_bit(IOSM_DEVLINK_INIT, &ipc_imem->flag))
 		ipc_devlink_deinit(ipc_imem->ipc_devlink);
 
@@ -596,7 +616,8 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 		if (!ipc_chnl_cfg_get(&chnl_cfg_port, ctrl_chl_idx)) {
 			ipc_imem->ipc_port[ctrl_chl_idx] = NULL;
 
-			if (ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7560_ID &&
+			if (!auto_open &&
+			    ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7560_ID &&
 			    chnl_cfg_port.wwan_port_type == WWAN_PORT_XMMRPC) {
 				ctrl_chl_idx++;
 				continue;
@@ -618,7 +639,35 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 		ctrl_chl_idx++;
 	}
 
+	if (auto_open) {
+		int i;
+
+		for (i = 0; i < IPC_MEM_MAX_CHANNELS; i++) {
+			struct iosm_cdev *port = ipc_imem->ipc_port[i];
+
+			if (!port)
+				continue;
+			port->channel = ipc_imem_sys_port_open(ipc_imem,
+							       port->chl_id,
+							       IPC_HP_CDEV_OPEN);
+			dev_info(ipc_imem->dev, "auto open chl %d: %s",
+				 port->chl_id, port->channel ? "ok" : "failed");
+		}
+		dev_info(ipc_imem->dev, "auto open mux: %d",
+			 ipc_imem_sys_wwan_open(ipc_imem, IP_MUX_SESSION_START));
+	}
+
 	ipc_debugfs_init(ipc_imem);
+
+	if (auto_open && ipc_imem->trace) {
+		ipc_imem->trace->channel =
+			ipc_imem_sys_port_open(ipc_imem, ipc_imem->trace->chl_id,
+					       IPC_HP_CDEV_OPEN);
+		if (ipc_imem->trace->channel)
+			ipc_imem->trace->mode = TRACE_ENABLE;
+		dev_info(ipc_imem->dev, "auto open trace: %s",
+			 ipc_imem->trace->channel ? "ok" : "failed");
+	}
 
 	ipc_task_queue_send_task(ipc_imem, ipc_imem_send_mdm_rdy_cb, 0, NULL, 0,
 				 false);
@@ -1330,6 +1379,92 @@ static int ipc_imem_config(struct iosm_imem *ipc_imem)
 	return -EIO;
 }
 
+/*
+ * badapple: raw boot pipe for a userspace loader. Apple's XMM7560 is
+ * flashless; the host feeds PSI, EBL and the images itself. In the ROM
+ * phase a write is the PSI image, after that writes and reads are packets
+ * on the flash channel.
+ */
+static ssize_t ipc_boot_pipe_write(struct file *f, const char __user *ubuf,
+				   size_t len, loff_t *ppos)
+{
+	struct iosm_imem *ipc_imem = f->private_data;
+	void *buf;
+	int ret;
+
+	if (len > SZ_4M)
+		return -E2BIG;
+	buf = memdup_user(ubuf, len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = ipc_imem_sys_devlink_write(ipc_imem->ipc_devlink, buf, len);
+	kfree(buf);
+	if (ret)
+		dev_err(ipc_imem->dev, "boot pipe write %zu: %d rom_exit %x",
+			len, ret, ipc_imem->rom_exit_code);
+	return ret ? (ret > 0 ? -EIO : ret) : len;
+}
+
+static ssize_t ipc_boot_pipe_read(struct file *f, char __user *ubuf,
+				  size_t len, loff_t *ppos)
+{
+	struct iosm_imem *ipc_imem = f->private_data;
+	u32 n = 0;
+	u8 *buf;
+	int ret;
+
+	len = min_t(size_t, len, SZ_1M);
+	buf = kmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	ret = ipc_imem_sys_devlink_read(ipc_imem->ipc_devlink, buf, len, &n);
+	if (!ret && copy_to_user(ubuf, buf, n))
+		ret = -EFAULT;
+	kfree(buf);
+	return ret ? ret : n;
+}
+
+static const struct file_operations ipc_boot_pipe_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = ipc_boot_pipe_read,
+	.write = ipc_boot_pipe_write,
+};
+
+static int ipc_boot_stage_show(struct seq_file *s, void *v)
+{
+	struct iosm_imem *ipc_imem = s->private;
+
+	seq_printf(s, "stage %08x phase %d rom_exit %x ipc_state %d\n",
+		   ipc_mmio_get_exec_stage(ipc_imem->mmio), ipc_imem->phase,
+		   ipc_imem->rom_exit_code,
+		   ipc_mmio_get_ipc_state(ipc_imem->mmio));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ipc_boot_stage);
+
+static int ipc_boot_mmio_show(struct seq_file *s, void *v)
+{
+	struct iosm_imem *ipc_imem = s->private;
+	int i;
+
+	for (i = 0; i < 0x100; i += 4)
+		seq_printf(s, "%s%08x", i % 32 ? " " : (i ? "\n" : ""),
+			   ioread32(ipc_imem->mmio->base + i));
+	seq_putc(s, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ipc_boot_mmio);
+
+static void ipc_boot_debugfs_init(struct iosm_imem *ipc_imem)
+{
+	struct dentry *d = debugfs_create_dir(KBUILD_MODNAME "_boot", NULL);
+
+	debugfs_create_file("pipe", 0600, d, ipc_imem, &ipc_boot_pipe_fops);
+	debugfs_create_file("stage", 0400, d, ipc_imem, &ipc_boot_stage_fops);
+	debugfs_create_file("mmio", 0400, d, ipc_imem, &ipc_boot_mmio_fops);
+}
+
 /* Pass the dev ptr to the shared memory driver and request the entry points */
 struct iosm_imem *ipc_imem_init(struct iosm_pcie *pcie, unsigned int device_id,
 				void __iomem *mmio, struct device *dev)
@@ -1401,6 +1536,8 @@ struct iosm_imem *ipc_imem_init(struct iosm_pcie *pcie, unsigned int device_id,
 	}
 
 	stage = ipc_mmio_get_exec_stage(ipc_imem->mmio);
+	dev_info(ipc_imem->dev, "exec stage %08x", stage);
+	ipc_boot_debugfs_init(ipc_imem);
 	if (stage == IPC_MEM_EXEC_STAGE_BOOT) {
 		/* Alloc and Register devlink */
 		ipc_imem->ipc_devlink = ipc_devlink_init(ipc_imem);

@@ -114,6 +114,8 @@ int ipc_flash_link_establish(struct iosm_imem *ipc_imem)
 	if (bytes_read != IOSM_LER_RSP_SIZE)
 		goto devlink_read_fail;
 
+	print_hex_dump(KERN_INFO, "iosm ler: ", DUMP_PREFIX_OFFSET, 16, 1,
+		       ler_data, bytes_read, false);
 	return 0;
 
 devlink_read_fail:
