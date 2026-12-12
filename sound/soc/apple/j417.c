@@ -56,6 +56,14 @@ static unsigned int capport = 1;
 module_param(capport, uint, 0644);
 static unsigned int rxslot;
 module_param(rxslot, uint, 0644);
+/*
+ * RUN530: playback channels offered, in slots 0..chans-1. Four: left and
+ * right for the woofers (slots 0, 1) and for the tweeters (slots 2, 3), so
+ * userspace can run a crossover; the amps' "ASP RX Slot" controls pick.
+ * MCA's DMA adapter takes at most four.
+ */
+static unsigned int chans = 4;
+module_param(chans, uint, 0644);
 
 static unsigned int j417_dai_fmt(void)
 {
@@ -93,18 +101,24 @@ static int j417_fe_hw_params(struct snd_pcm_substream *substream,
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
-	static unsigned int tx_mask = 3, rx_mask = 3;
-	unsigned int mask = GENMASK(params_channels(params) - 1, 0);
+	static unsigned int rx_mask = 3;
+	/* MCA crops the mask to the stream's channels and offers its width */
+	unsigned int tx_mask = GENMASK(chans - 1, 0);
 	int ret;
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		tx_mask = mask;
-	else
-		rx_mask = mask << rxslot;
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		rx_mask = GENMASK(params_channels(params) - 1, 0) << rxslot;
 	ret = snd_soc_dai_set_tdm_slot(cpu, tx_mask, rx_mask, slots, slot_width);
 	if (ret)
 		return ret;
 	return snd_soc_dai_set_bclk_ratio(cpu, slots * slot_width);
+}
+
+/* MCA limits a stream's channels by the mask it has when the PCM is opened */
+static int j417_fe_init(struct snd_soc_pcm_runtime *rtd)
+{
+	return snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_cpu(rtd, 0),
+					GENMASK(chans - 1, 0), 3, slots, slot_width);
 }
 
 static int j417_fe_startup(struct snd_pcm_substream *substream)
@@ -129,6 +143,7 @@ static struct snd_soc_dai_link j417_links[] = {
 		.dpcm_merged_chan = 1,
 		.dpcm_merged_format = 1,
 		.ops = &j417_fe_ops,
+		.init = j417_fe_init,
 		SND_SOC_DAILINK_REG(fe),
 	},
 	{
