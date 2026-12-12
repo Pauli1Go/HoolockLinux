@@ -88,8 +88,17 @@ static int macsmc_gpio_nr(smc_key key)
 	return low | (high << 4);
 }
 
+/*
+ * Lines MAX_GPIO and up are the lower case gpXX keys: A12Z iPads drive the
+ * wifi REG_ON through 'gp10' (ADT /amfm function-reg_on), which is a second
+ * PMU GPIO bank the SMC exposes under that prefix.
+ */
 static int macsmc_gpio_key(unsigned int offset)
 {
+	if (offset >= MAX_GPIO) {
+		offset -= MAX_GPIO;
+		return _SMC_KEY("gp\0\0") | hex_asc_hi(offset) << 8 | hex_asc_lo(offset);
+	}
 	return _SMC_KEY("gP\0\0") | hex_asc_hi(offset) << 8 | hex_asc_lo(offset);
 }
 
@@ -229,6 +238,13 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 		set_bit(gpio_nr, valid_mask);
 	}
 
+	for (i = 0; i < MAX_GPIO; i++) {
+		struct apple_smc_key_info info;
+
+		if (!apple_smc_get_key_info(smcgp->smc, macsmc_gpio_key(MAX_GPIO + i), &info))
+			set_bit(MAX_GPIO + i, valid_mask);
+	}
+
 	return 0;
 }
 
@@ -269,7 +285,7 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	smcgp->gc.get_direction = macsmc_gpio_get_direction;
 	smcgp->gc.init_valid_mask = macsmc_gpio_init_valid_mask;
 	smcgp->gc.can_sleep = true;
-	smcgp->gc.ngpio = MAX_GPIO;
+	smcgp->gc.ngpio = 2 * MAX_GPIO;
 	smcgp->gc.base = -1;
 	smcgp->gc.parent = &pdev->dev;
 
