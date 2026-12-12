@@ -323,8 +323,8 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 }
 
 /*
- * T8027 (A12Z): RUN477 showed the SETUP packet ACKed but left in the RX FIFO
- * (GINTSTS.RxFLvl set, data stage never sent) with internal DMA enabled.
+ * T8027 (A12Z): with internal DMA enabled the SETUP packet was ACKed but left
+ * in the RX FIFO (GINTSTS.RxFLvl set, data stage never sent).
  * iBoot clears the complex DMA remap, so run the core in slave (PIO) mode.
  */
 static void dwc2_set_apple_t8027_params(struct dwc2_hsotg *hsotg)

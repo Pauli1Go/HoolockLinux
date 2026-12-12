@@ -4582,21 +4582,20 @@ static void dwc2_apple_connect(struct dwc2_hsotg *hsotg)
  * once the host is in this state, every toggle fails the same way.
  *
  * So redo what soft_connect does, on a timer, until the gadget is
- * configured. It never gives up: after DWC2_APPLE_RETRY_LIMIT quick tries it
- * goes on every DWC2_APPLE_SLOW_DELAY_MS, quietly, so a cable plugged in late
- * still works. A bus reset while no retries run, as from a new host, starts
- * the quick tries again; the resets the retries cause themselves do not.
+ * configured, at most DWC2_APPLE_RETRY_LIMIT times. Then it waits: a bus
+ * reset while no retries run, as from a new host, or a pull-up asked for
+ * from outside starts the quick tries again; the resets the retries cause
+ * themselves do not.
  *
  * The stop condition is the configured state and not a non-zero device
  * address: the host sometimes assigns an address, fails the descriptor read
  * anyway, and resets the port, which puts the address back to zero. Watching
  * the address tore down sessions that were about to succeed.
  *
- * ponytail: one static instance, because this SoC has one device controller.
+ * One static instance, because this SoC has one device controller.
  */
 #define DWC2_APPLE_RETRY_DELAY_MS	3000
 #define DWC2_APPLE_RETRY_LIMIT		10
-#define DWC2_APPLE_SLOW_DELAY_MS	15000
 
 static struct dwc2_hsotg *dwc2_apple_hsotg;
 static int dwc2_apple_retries;
@@ -4618,7 +4617,10 @@ static void dwc2_apple_readdress(struct work_struct *work)
 {
 	struct dwc2_hsotg *hsotg = dwc2_apple_hsotg;
 	unsigned long flags;
-	bool slow;
+
+	/* dwc2_hsotg_udc_stop() clears it before cancelling this work */
+	if (!hsotg)
+		return;
 
 	spin_lock_irqsave(&hsotg->lock, flags);
 
@@ -4633,16 +4635,14 @@ static void dwc2_apple_readdress(struct work_struct *work)
 		return;
 	}
 
-	slow = ++dwc2_apple_retries > DWC2_APPLE_RETRY_LIMIT;
-
 	/*
-	 * RUN533: no restarts for ever. A restart runs the core reset under the
-	 * lock with interrupts off and stops this CPU for about 155 ms; every
-	 * 15 s without a host (on a dongle, or with nothing plugged in) that
-	 * was an audible and visible hitch. After the quick tries, wait for a
-	 * bus reset or a new pull-up, which both start them again.
+	 * No restarts for ever. A restart runs the core reset under the lock
+	 * with interrupts off and stops this CPU for about 155 ms; repeated
+	 * every 15 s without a host (on a dongle, or with nothing plugged in)
+	 * that was an audible and visible hitch. After the quick tries, wait
+	 * for a bus reset or a new pull-up, which both start them again.
 	 */
-	if (slow) {
+	if (++dwc2_apple_retries > DWC2_APPLE_RETRY_LIMIT) {
 		dwc2_apple_active = false;
 		spin_unlock_irqrestore(&hsotg->lock, flags);
 		dev_warn(hsotg->dev, "apple: not configured after %d restarts, waiting for a bus reset or a new pull-up\n",
@@ -4657,9 +4657,8 @@ static void dwc2_apple_readdress(struct work_struct *work)
 	 */
 	if (dwc2_readl(hsotg, DCFG) & DCFG_DEVADDR_MASK) {
 		spin_unlock_irqrestore(&hsotg->lock, flags);
-		if (!slow)
-			dev_info(hsotg->dev, "apple: addressed, waiting (pass %d)\n",
-				 dwc2_apple_retries);
+		dev_info(hsotg->dev, "apple: addressed, waiting (pass %d)\n",
+			 dwc2_apple_retries);
 		goto again;
 	}
 
@@ -4679,17 +4678,12 @@ static void dwc2_apple_readdress(struct work_struct *work)
 	spin_unlock_irqrestore(&hsotg->lock, flags);
 	enable_irq(hsotg->irq);
 
-	if (!slow)
-		dev_info(hsotg->dev, "apple: no address, restart %d\n",
-			 dwc2_apple_retries);
-	else if (dwc2_apple_retries == DWC2_APPLE_RETRY_LIMIT + 1)
-		dev_warn(hsotg->dev, "apple: not configured, retrying every %d s\n",
-			 DWC2_APPLE_SLOW_DELAY_MS / 1000);
+	dev_info(hsotg->dev, "apple: no address, restart %d\n",
+		 dwc2_apple_retries);
 
 again:
 	queue_delayed_work(system_dfl_wq, &dwc2_apple_retry_work,
-			   msecs_to_jiffies(slow ? DWC2_APPLE_SLOW_DELAY_MS :
-						   DWC2_APPLE_RETRY_DELAY_MS));
+			   msecs_to_jiffies(DWC2_APPLE_RETRY_DELAY_MS));
 }
 
 /* A bus reset, in the interrupt handler under hsotg->lock. */
@@ -4811,7 +4805,15 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
 	hsotg->gadget.speed = USB_SPEED_UNKNOWN;
 	hsotg->enabled = 0;
 
+	/* Apple: no more retries for this controller, see dwc2_apple_readdress() */
+	if (hsotg == dwc2_apple_hsotg) {
+		dwc2_apple_hsotg = NULL;
+		dwc2_apple_active = false;
+	}
+
 	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	cancel_delayed_work_sync(&dwc2_apple_retry_work);
 
 	if (!IS_ERR_OR_NULL(hsotg->uphy))
 		otg_set_peripheral(hsotg->uphy->otg, NULL);

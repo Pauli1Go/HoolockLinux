@@ -21,6 +21,7 @@
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <linux/device.h>
+#include <linux/mutex.h>
 
 /* These look similar to ATC's USB2PHY_CTL and USB2PHY_SIG */
 #define AUSB_CTL			0x00
@@ -48,12 +49,17 @@ struct ausb_usbphy {
 	struct phy *phy_drd;
 	void __iomem *usb3_ctl;
 	void __iomem *usb3_pipe;
-	void __iomem *usb3_cfg;		/* RUN529: 0x25d990000, optional */
-	void __iomem *usb3_sram;	/* RUN529: 0x25d9b0000, optional */
+	void __iomem *usb3_cfg;		/* reg 4, optional */
+	void __iomem *usb3_sram;	/* reg 5, optional */
 	resource_size_t usb3_sram_size;
 	const struct firmware *usb3_sram_fw;
+	/*
+	 * Both phys drive the same registers: serialises their init/exit and
+	 * the host_active decision.
+	 */
+	struct mutex lock;
 	bool host_active;
-	/* RUN528: role from the Type-C controller (tipd), applied by rebinding the dwc3 */
+	/* role from the Type-C controller (tipd), applied by rebinding the dwc3 */
 	struct usb_role_switch *role_sw;
 	struct device *drd_dev;
 	struct work_struct role_work;
@@ -131,9 +137,10 @@ MODULE_PARM_DESC(host, "T8027: give the port to the dwc3 (USB host) when it is i
 static int ausb_phy_usb2_power_on(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+	guard(mutex)(&aphy->lock);
 
 	/* T8027: the port belongs to the dwc3, do not take it back */
-	if (aphy->host_active || (ausb_host && aphy->usb3_ctl))
+	if (aphy->host_active || (READ_ONCE(ausb_host) && aphy->usb3_ctl))
 		return 0;
 
 	/*
@@ -212,6 +219,7 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 static int ausb_phy_usb2_power_off(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+	guard(mutex)(&aphy->lock);
 
 	if (aphy->host_active)
 		return 0;
@@ -235,11 +243,12 @@ static int ausb_phy_usb2_power_off(struct phy *phy)
  * powered and in "USB" mode: without it its port registers ignore every write
  * (GSTS shows a CSR timeout), although the connect status still follows the
  * line. Sequence and values from AppleT8027TypeCPhy/AppleT8027USB3Phy of
- * iPadOS 18.6.2 (RUN527).
+ * iPadOS 18.6.2.
  *
- * The role is a parameter, not detected: nothing reads the Type-C controller
- * yet. phy_apple_ausb.host=1 on the command line, or written at runtime
- * followed by unbinding and binding the dwc3, which runs its PHY init again.
+ * The role comes from the Type-C controller through the role switch below.
+ * Without one (no usb-role-switch in the DT), phy_apple_ausb.host=1 on the
+ * command line, or written at runtime followed by unbinding and binding the
+ * dwc3, which runs its PHY init again.
  */
 
 #define USB3PHY_CTL			0x00
@@ -291,7 +300,7 @@ static int ausb_usb3phy_on(struct ausb_usbphy *aphy)
 		return ret;
 	}
 
-	/* RUN529: the SRAM patch, needed for SuperSpeed */
+	/* the SRAM patch, needed for SuperSpeed */
 	if (aphy->usb3_cfg && aphy->usb3_sram && aphy->usb3_sram_fw) {
 		const u8 *p = aphy->usb3_sram_fw->data;
 		const u8 *end = p + aphy->usb3_sram_fw->size;
@@ -356,8 +365,9 @@ static int ausb_phy_drd_init(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
 	int ret;
+	guard(mutex)(&aphy->lock);
 
-	if (!ausb_host || !aphy->usb3_ctl)
+	if (!READ_ONCE(ausb_host) || !aphy->usb3_ctl)
 		return 0;
 
 	ret = ausb_usb3phy_on(aphy);
@@ -389,6 +399,7 @@ static int ausb_phy_drd_init(struct phy *phy)
 static int ausb_phy_drd_exit(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+	guard(mutex)(&aphy->lock);
 
 	if (!aphy->host_active)
 		return 0;
@@ -423,21 +434,29 @@ static struct phy *ausb_phy_xlate(struct device *dev, const struct of_phandle_ar
 }
 
 /*
- * RUN528: the Type-C controller reports the data role through this switch.
+ * The Type-C controller reports the data role through this switch.
  * The dwc3 has to be initialised after the PHY is switched, so a role change
  * is applied by unbinding and binding it; its PHY init/exit above do the rest.
  * No partner (USB_ROLE_NONE) is treated as device, which keeps the gadget.
+ * aphy->lock is not held across the unbind and bind: they call the PHY ops.
  */
 static void ausb_role_work(struct work_struct *work)
 {
 	struct ausb_usbphy *aphy = container_of(work, struct ausb_usbphy, role_work);
-	bool host = aphy->role == USB_ROLE_HOST;
+	bool host = READ_ONCE(aphy->role) == USB_ROLE_HOST;
 
-	if (host == ausb_host && host == aphy->host_active)
+	mutex_lock(&aphy->lock);
+	if (host == READ_ONCE(ausb_host) && host == aphy->host_active) {
+		mutex_unlock(&aphy->lock);
 		return;
+	}
+	mutex_unlock(&aphy->lock);
+
 	dev_info(aphy->dev, "Type-C data role: %s\n", host ? "host" : "device");
 	device_release_driver(aphy->drd_dev);
-	ausb_host = host;
+	mutex_lock(&aphy->lock);
+	WRITE_ONCE(ausb_host, host);
+	mutex_unlock(&aphy->lock);
 	if (device_attach(aphy->drd_dev) < 0)
 		dev_err(aphy->dev, "dwc3 did not bind again\n");
 }
@@ -446,7 +465,7 @@ static int ausb_role_set(struct usb_role_switch *sw, enum usb_role role)
 {
 	struct ausb_usbphy *aphy = usb_role_switch_get_drvdata(sw);
 
-	aphy->role = role;
+	WRITE_ONCE(aphy->role, role);
 	schedule_work(&aphy->role_work);
 	return 0;
 }
@@ -455,7 +474,21 @@ static enum usb_role ausb_role_get(struct usb_role_switch *sw)
 {
 	struct ausb_usbphy *aphy = usb_role_switch_get_drvdata(sw);
 
-	return aphy->role;
+	return READ_ONCE(aphy->role);
+}
+
+/* devm actions, run in reverse order: the switch goes before the provider */
+static void ausb_role_teardown(void *data)
+{
+	struct ausb_usbphy *aphy = data;
+
+	usb_role_switch_unregister(aphy->role_sw);
+	cancel_work_sync(&aphy->role_work);
+}
+
+static void ausb_put_drd(void *data)
+{
+	put_device(data);
 }
 
 static const struct phy_ops ausb_phy_usb2_ops = {
@@ -469,10 +502,16 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 	struct ausb_usbphy *aphy;
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
+	bool want_role_sw;
+	int ret;
 
 	aphy = devm_kzalloc(&pdev->dev, sizeof(*aphy), GFP_KERNEL);
 	if (!aphy)
 		return -ENOMEM;
+
+	ret = devm_mutex_init(dev, &aphy->lock);
+	if (ret)
+		return ret;
 
 	if (of_property_read_u32(np, "apple,cfg0-device", &aphy->cfg0_device))
 		return -ENODEV;
@@ -525,15 +564,38 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 	}
 	platform_set_drvdata(pdev, aphy);
 
-	if (aphy->phy_drd && of_property_present(np, "usb-role-switch")) {
-		struct usb_role_switch_desc desc = { };
-		struct device_node *drd = of_parse_phandle(np, "apple,drd", 0);
-		struct platform_device *drd_pdev = drd ? of_find_device_by_node(drd) : NULL;
+	want_role_sw = aphy->phy_drd && of_property_present(np, "usb-role-switch");
+	if (want_role_sw && !IS_REACHABLE(CONFIG_USB_ROLE_SWITCH)) {
+		dev_warn(dev, "usb-role-switch without CONFIG_USB_ROLE_SWITCH, the role follows the host parameter\n");
+		want_role_sw = false;
+	}
 
+	/* everything that can defer comes before the provider */
+	if (want_role_sw) {
+		struct device_node *drd = of_parse_phandle(np, "apple,drd", 0);
+		struct platform_device *drd_pdev;
+
+		if (!drd)
+			return dev_err_probe(dev, -EINVAL, "usb-role-switch needs apple,drd\n");
+		drd_pdev = of_find_device_by_node(drd);
 		of_node_put(drd);
 		if (!drd_pdev)
 			return -EPROBE_DEFER;
 		aphy->drd_dev = &drd_pdev->dev;
+		ret = devm_add_action_or_reset(dev, ausb_put_drd, aphy->drd_dev);
+		if (ret)
+			return ret;
+	}
+
+	/* the provider before the switch: a role change rebinds the dwc3, which needs it */
+	aphy->phy_provider = devm_of_phy_provider_register(&pdev->dev,
+		ausb_phy_xlate);
+	if (IS_ERR(aphy->phy_provider))
+		return PTR_ERR(aphy->phy_provider);
+
+	if (IS_REACHABLE(CONFIG_USB_ROLE_SWITCH) && aphy->drd_dev) {
+		struct usb_role_switch_desc desc = { };
+
 		aphy->role = USB_ROLE_DEVICE;
 		INIT_WORK(&aphy->role_work, ausb_role_work);
 		desc.fwnode = dev_fwnode(dev);
@@ -544,12 +606,12 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 		aphy->role_sw = usb_role_switch_register(dev, &desc);
 		if (IS_ERR(aphy->role_sw))
 			return PTR_ERR(aphy->role_sw);
+		ret = devm_add_action_or_reset(dev, ausb_role_teardown, aphy);
+		if (ret)
+			return ret;
 	}
 
-	aphy->phy_provider = devm_of_phy_provider_register(&pdev->dev,
-		ausb_phy_xlate);
-
-	return PTR_ERR_OR_ZERO(aphy->phy_provider);
+	return 0;
 }
 
 static const struct of_device_id ausb_usbphy_of_match[] = {
@@ -562,6 +624,8 @@ static struct platform_driver ausb_usbphy_driver = {
 	.driver = {
 		.of_match_table = ausb_usbphy_of_match,
 		.name = "phy-apple-ausb",
+		/* a phy provider and role switch with users cannot go away */
+		.suppress_bind_attrs = true,
 	}
 
 };
