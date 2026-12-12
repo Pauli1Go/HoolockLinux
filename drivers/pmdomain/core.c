@@ -1388,6 +1388,42 @@ late_initcall_sync(genpd_power_off_unused);
 
 #ifdef CONFIG_PM_SLEEP
 
+/*
+ * Bring-up aid: domains that system sleep leaves on. "all", or names
+ * separated by commas; a leading "!" turns the list around (everything
+ * stays on except the names).
+ */
+static char genpd_sleep_keep[512];
+module_param_string(sleep_keep, genpd_sleep_keep, sizeof(genpd_sleep_keep), 0644);
+
+static bool genpd_sleep_kept(struct generic_pm_domain *genpd)
+{
+	const char *list = genpd_sleep_keep, *p;
+	bool invert = false, found = false;
+	size_t n;
+
+	if (!*list)
+		return false;
+	if (sysfs_streq(list, "all"))
+		return true;
+	if (*list == '!') {
+		invert = true;
+		list++;
+	}
+	/* a nameless domain is never in the list */
+	if (!genpd->name || !*genpd->name)
+		return invert;
+	n = strlen(genpd->name);
+	for (p = list; (p = strstr(p, genpd->name)); p += n) {
+		if ((p == list || p[-1] == ',') &&
+		    (p[n] == 0 || p[n] == ',' || p[n] == '\n')) {
+			found = true;
+			break;
+		}
+	}
+	return found != invert;
+}
+
 /**
  * genpd_sync_power_off - Synchronously power off a PM domain and its parents.
  * @genpd: PM domain to power off, if possible.
@@ -1401,38 +1437,6 @@ late_initcall_sync(genpd_power_off_unused);
  * transitions. The "noirq" callbacks may be executed asynchronously, thus in
  * these cases the lock must be held.
  */
-/*
- * Bring-up aid: domains that system sleep leaves on. "all", or names
- * separated by commas; a leading "!" turns the list around (everything
- * stays on except the names).
- */
-static char genpd_sleep_keep[512];
-module_param_string(sleep_keep, genpd_sleep_keep, sizeof(genpd_sleep_keep), 0644);
-
-static bool genpd_sleep_kept(struct generic_pm_domain *genpd)
-{
-	const char *list = genpd_sleep_keep, *p;
-	bool invert = false, found = false;
-	size_t n = strlen(genpd->name);
-
-	if (!*list)
-		return false;
-	if (sysfs_streq(list, "all"))
-		return true;
-	if (*list == '!') {
-		invert = true;
-		list++;
-	}
-	for (p = list; (p = strstr(p, genpd->name)); p += n) {
-		if ((p == list || p[-1] == ',') &&
-		    (p[n] == 0 || p[n] == ',' || p[n] == '\n')) {
-			found = true;
-			break;
-		}
-	}
-	return found != invert;
-}
-
 static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
 				 unsigned int depth)
 {

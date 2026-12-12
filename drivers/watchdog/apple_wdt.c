@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/watchdog.h>
 #include <linux/interrupt.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 
 /*
@@ -27,7 +28,10 @@
  * This information can be used to implement pretimeout support at a later time.
  *
  * APPLE_WDT_WDx_CUR_TIME is a simple counter incremented for each tick of the
- * reference clock. It can also be overwritten to any value.
+ * reference clock. It can also be overwritten to any value. (To be verified
+ * on T8027: an early bring-up note says a write of 0 did not take effect
+ * there. The start/ping/set_timeout paths below and the wake timer rely on
+ * it.)
  * Whenever APPLE_WDT_CTRL_RESET_EN is set in APPLE_WDT_WDx_CTRL and
  * APPLE_WDT_WDx_CUR_TIME >= APPLE_WDT_WDx_BITE_TIME the entire machine is
  * reset.
@@ -59,21 +63,31 @@ struct apple_wdt {
 	struct watchdog_device wdd;
 	void __iomem *regs;
 	unsigned long clk_rate;
+	spinlock_t wake_lock;	/* wake_left, sleeping and the WD0 registers */
 	u32 wake_left;		/* seconds until the WD0 interrupt wakes the system */
+	bool sleeping;		/* between the system suspend and resume callbacks */
 };
 
 #define APPLE_WDT_WAKE_CHUNK	120
 
+/* Seconds per WD0 period; the bark time must fit in 32 bits of clock ticks. */
+static u32 apple_wdt_wake_chunk(struct apple_wdt *wdt)
+{
+	return min_t(u32, wdt->wake_left,
+		     min_t(unsigned long, APPLE_WDT_WAKE_CHUNK, U32_MAX / wdt->clk_rate));
+}
+
 /*
  * Debug wake-up timer for system sleep tests on machines without a usable
- * RTC alarm: WD0 can raise an interrupt (bark) without resetting. Long
- * delays are split into chunks; in between only the counter is restarted
- * (and WD1, if someone armed it, is kept from biting while we sleep on
- * purpose).
+ * RTC alarm (T8027 only): WD0 can raise an interrupt (bark) without
+ * resetting. RESET_EN is never set on WD0. Long delays are split into
+ * chunks; in between only the counter is restarted (and WD1, if someone
+ * armed it, is kept from biting while we sleep on purpose). Called with
+ * wake_lock held.
  */
 static void apple_wdt_wake_arm(struct apple_wdt *wdt)
 {
-	u32 s = min_t(u32, wdt->wake_left, APPLE_WDT_WAKE_CHUNK);
+	u32 s = apple_wdt_wake_chunk(wdt);
 
 	writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CTRL);
 	writel_relaxed(U32_MAX, wdt->regs + APPLE_WDT_WD0_BITE_TIME);
@@ -86,14 +100,20 @@ static void apple_wdt_wake_arm(struct apple_wdt *wdt)
 static irqreturn_t apple_wdt_irq(int irq, void *p)
 {
 	struct apple_wdt *wdt = p;
-	u32 s = min_t(u32, wdt->wake_left, APPLE_WDT_WAKE_CHUNK);
+	u32 s;
 
+	spin_lock(&wdt->wake_lock);
+	s = apple_wdt_wake_chunk(wdt);
 	writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
 	wdt->wake_left -= s;
 	if (wdt->wake_left) {
-		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+		/* only while asleep: awake, WD1 must keep its normal semantics */
+		if (wdt->sleeping)
+			writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 		apple_wdt_wake_arm(wdt);
+		spin_unlock(&wdt->wake_lock);
 	} else {
+		spin_unlock(&wdt->wake_lock);
 		pm_system_wakeup();
 	}
 	return IRQ_HANDLED;
@@ -103,14 +123,17 @@ static ssize_t wake_after_store(struct device *dev, struct device_attribute *att
 				const char *buf, size_t n)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
+	unsigned long flags;
 	u32 v;
 
 	if (kstrtou32(buf, 0, &v))
 		return -EINVAL;
+	spin_lock_irqsave(&wdt->wake_lock, flags);
 	writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
 	wdt->wake_left = v;
 	if (v)
 		apple_wdt_wake_arm(wdt);
+	spin_unlock_irqrestore(&wdt->wake_lock, flags);
 	return n;
 }
 
@@ -122,6 +145,35 @@ static ssize_t wake_after_show(struct device *dev, struct device_attribute *attr
 	return sysfs_emit(buf, "%u\n", wdt->wake_left);
 }
 static DEVICE_ATTR_RW(wake_after);
+
+static void apple_wdt_wake_remove(void *data)
+{
+	struct device *dev = data;
+	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	device_remove_file(dev, &dev_attr_wake_after);
+	/* no further wake-up from a timer nobody can see any more */
+	writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
+}
+
+/* The wake timer is a T8027 bring-up aid; leave other SoCs' WD0 alone. */
+static void apple_wdt_wake_init(struct platform_device *pdev, struct apple_wdt *wdt)
+{
+	struct device *dev = &pdev->dev;
+	int irq;
+
+	if (!of_device_is_compatible(dev->of_node, "apple,t8027-wdt") &&
+	    !of_machine_is_compatible("apple,t8027"))
+		return;
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq <= 0 || devm_request_irq(dev, irq, apple_wdt_irq, IRQF_NO_SUSPEND,
+					 "apple-wdt-wake", wdt))
+		return;
+	if (device_create_file(dev, &dev_attr_wake_after))
+		return;
+	devm_add_action_or_reset(dev, apple_wdt_wake_remove, dev);
+}
 
 static struct apple_wdt *to_apple_wdt(struct watchdog_device *wdd)
 {
@@ -224,7 +276,6 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	struct apple_wdt *wdt;
 	struct clk *clk;
 	u32 wdt_ctrl;
-	int irq;
 
 	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
 	if (!wdt)
@@ -243,10 +294,8 @@ static int apple_wdt_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, wdt);
 
-	irq = platform_get_irq_optional(pdev, 0);
-	if (irq > 0 && !devm_request_irq(dev, irq, apple_wdt_irq, IRQF_NO_SUSPEND,
-					 "apple-wdt-wake", wdt))
-		device_create_file(dev, &dev_attr_wake_after);
+	spin_lock_init(&wdt->wake_lock);
+	apple_wdt_wake_init(pdev, wdt);
 
 	wdt->wdd.ops = &apple_wdt_ops;
 	wdt->wdd.info = &apple_wdt_info;
@@ -265,10 +314,20 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	return devm_watchdog_register_device(dev, &wdt->wdd);
 }
 
+static void apple_wdt_set_sleeping(struct apple_wdt *wdt, bool sleeping)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wdt->wake_lock, flags);
+	wdt->sleeping = sleeping;
+	spin_unlock_irqrestore(&wdt->wake_lock, flags);
+}
+
 static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
+	apple_wdt_set_sleeping(wdt, false);
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
 
@@ -281,6 +340,7 @@ static int apple_wdt_suspend(struct device *dev)
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
+	apple_wdt_set_sleeping(wdt, true);
 
 	return 0;
 }

@@ -223,6 +223,17 @@ static int apple_soc_cpufreq_set_target_rail(struct apple_cpu_priv *priv,
 			 readq_relaxed(priv->reg_base + APPLE_DVFS_ROWS +
 				       pstate * APPLE_DVFS_ROW_STRIDE));
 
+	/*
+	 * An empty row would drive the rail to its lowest code once the clock
+	 * has switched. Refuse the switch rather than run the cluster out of
+	 * spec.
+	 */
+	if (!want) {
+		dev_warn_ratelimited(priv->cpu_dev, "pstate %u has no voltage in its row, not switching\n",
+				     pstate);
+		return -EINVAL;
+	}
+
 	/* Raise the voltage before the clock, and lower it after. */
 	have = FIELD_GET(APPLE_RAIL_CODE, readl_relaxed(priv->rail));
 	if (want > have) {
