@@ -94,6 +94,7 @@ struct macsmc_power {
 	 * (Modern firmware)
 	 */
 	bool fw_ge_27;
+	bool b0rm_swap; /* B0RM is big endian */
 
 	u32 b0ap_type; /* SMC key type for power now (si16 or si32) */
 
@@ -330,7 +331,7 @@ static int macsmc_battery_get_capacity_level(struct macsmc_power *power)
 static s16 macsmc_swap_b0rm(struct macsmc_power *power, s16 b0rm)
 {
 	/* B0RM was Big Endian, likely pass through from TI gas gauge */
-	return power->fw_ge_27 ? b0rm : (s16)swab16(b0rm);
+	return power->b0rm_swap ? (s16)swab16(b0rm) : b0rm;
 }
 
 static int macsmc_battery_get_property(struct power_supply *psy,
@@ -773,6 +774,25 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		else {
 			dev_err(&pdev->dev, "Unexpected BCF0 key size %d\n", info.size);
 			return -EIO;
+		}
+
+		/*
+		 * B0RM byte order does not always follow BCF0: the A12 iPhone
+		 * SMC has a 4 byte BCF0 and a little endian B0RM. Take the
+		 * order that lands closer to BUIC percent of B0FC.
+		 */
+		power->b0rm_swap = !power->fw_ge_27;
+		{
+			u16 rm, fc;
+			u8 uic;
+
+			if (apple_smc_read_u16(smc, SMC_KEY(B0RM), &rm) >= 0 &&
+			    apple_smc_read_u16(smc, SMC_KEY(B0FC), &fc) >= 0 &&
+			    apple_smc_read_u8(smc, SMC_KEY(BUIC), &uic) >= 0) {
+				int want = fc * uic / 100;
+
+				power->b0rm_swap = abs(swab16(rm) - want) < abs(rm - want);
+			}
 		}
 
 		/* B0AP changed from si16 to si32 in iOS 15.0 so detect it here */
