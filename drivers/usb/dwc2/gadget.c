@@ -22,6 +22,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/slab.h>
+#include <linux/of.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -3705,6 +3706,8 @@ static void dwc2_gadget_handle_incomplete_isoc_out(struct dwc2_hsotg *hsotg)
  * @irq: The IRQ number triggered
  * @pw: The pw value when registered the handler.
  */
+static void dwc2_apple_restart(struct dwc2_hsotg *hsotg);
+
 static irqreturn_t dwc2_hsotg_irq(int irq, void *pw)
 {
 	struct dwc2_hsotg *hsotg = pw;
@@ -3755,6 +3758,7 @@ irq_retry:
 
 		/* Report disconnection if it is not already done. */
 		dwc2_hsotg_disconnect(hsotg);
+		dwc2_apple_restart(hsotg);
 
 		/* Reset device address to zero */
 		dwc2_clear_bit(hsotg, DCFG, DCFG_DEVADDR_MASK);
@@ -4522,6 +4526,164 @@ static void dwc2_hsotg_init(struct dwc2_hsotg *hsotg)
 		dwc2_set_bit(hsotg, GAHBCFG, GAHBCFG_DMA_EN);
 }
 
+/*
+ * Apple A-series: nothing wires VBUS sensing, so the controller never asserts
+ * B-session valid and dwc2_hsotg_pullup() bails out early because op_state is
+ * not B_PERIPHERAL, leaving the soft disconnect set. The gadget then binds,
+ * logs "bound driver", and is invisible to every host. Force the session,
+ * claim peripheral role, and connect here rather than waiting for a VBUS
+ * event that cannot arrive. Called with hsotg->lock held.
+ */
+static void dwc2_apple_connect(struct dwc2_hsotg *hsotg)
+{
+	u32 gotgctl = dwc2_readl(hsotg, GOTGCTL);
+
+	gotgctl |= GOTGCTL_DBNCE_FLTR_BYPASS;
+	gotgctl |= GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL;
+	gotgctl |= GOTGCTL_AVALOEN | GOTGCTL_VBVALOEN;
+	dwc2_writel(hsotg, gotgctl, GOTGCTL);
+
+	hsotg->op_state = OTG_STATE_B_PERIPHERAL;
+	hsotg->enabled = 1;
+
+	/*
+	 * The delays replace four dev_info calls that used to sit in these
+	 * exact spots and turned out to be load bearing: with them the gadget
+	 * enumerated, without them the host gave up with "device descriptor
+	 * read/64, error -110". The console is a 155x168 simpledrm
+	 * framebuffer, so every line cost milliseconds, and that was the only
+	 * thing separating the session force, dwc2_force_mode() and the
+	 * connect. mdelay, not msleep: the caller holds hsotg->lock with
+	 * interrupts off.
+	 */
+	mdelay(50);
+
+	/*
+	 * Device registers are inert while the core sits in host mode, which
+	 * is why DCTL writes were being swallowed. Force device mode before
+	 * touching anything else.
+	 */
+	dwc2_force_mode(hsotg, false);
+	mdelay(50);
+
+	dwc2_hsotg_core_connect(hsotg);
+	mdelay(50);
+}
+
+/*
+ * Apple A-series: re-announce the gadget until the host configures it.
+ *
+ * On some boots the host resets the port, the gadget logs "new device is
+ * high-speed", and then SET_ADDRESS is never answered: the host says "device
+ * not accepting address, error -71" and DOEPINT0 has OUTTknEPdis set, an OUT
+ * token arriving while EP0 OUT was not armed. Unplugging the cable fixes it,
+ * and so does writing the UDC's soft_connect, which stops and restarts the
+ * controller, PHY included. Toggling only the soft disconnect bit does not:
+ * once the host is in this state, every toggle fails the same way.
+ *
+ * So redo what soft_connect does, on a timer, until the gadget is
+ * configured. It never gives up: after DWC2_APPLE_RETRY_LIMIT quick tries it
+ * goes on every DWC2_APPLE_SLOW_DELAY_MS, quietly, so a cable plugged in late
+ * still works. A bus reset while no retries run, as from a new host, starts
+ * the quick tries again; the resets the retries cause themselves do not.
+ *
+ * The stop condition is the configured state and not a non-zero device
+ * address: the host sometimes assigns an address, fails the descriptor read
+ * anyway, and resets the port, which puts the address back to zero. Watching
+ * the address tore down sessions that were about to succeed.
+ *
+ * ponytail: one static instance, because this SoC has one device controller.
+ */
+#define DWC2_APPLE_RETRY_DELAY_MS	3000
+#define DWC2_APPLE_RETRY_LIMIT		10
+#define DWC2_APPLE_SLOW_DELAY_MS	15000
+
+static struct dwc2_hsotg *dwc2_apple_hsotg;
+static int dwc2_apple_retries;
+static bool dwc2_apple_active;	/* under hsotg->lock */
+
+static void dwc2_apple_readdress(struct work_struct *work);
+static DECLARE_DELAYED_WORK(dwc2_apple_retry_work, dwc2_apple_readdress);
+
+/* Quick tries from the start. Under hsotg->lock. */
+static void dwc2_apple_schedule(void)
+{
+	dwc2_apple_retries = 0;
+	dwc2_apple_active = true;
+	mod_delayed_work(system_dfl_wq, &dwc2_apple_retry_work,
+			 msecs_to_jiffies(DWC2_APPLE_RETRY_DELAY_MS));
+}
+
+static void dwc2_apple_readdress(struct work_struct *work)
+{
+	struct dwc2_hsotg *hsotg = dwc2_apple_hsotg;
+	unsigned long flags;
+	bool slow;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+
+	/* Unbound or pulled up off on purpose: leave it disconnected. */
+	if (!hsotg->driver || !hsotg->enabled ||
+	    hsotg->gadget.state == USB_STATE_CONFIGURED) {
+		dwc2_apple_active = false;
+		spin_unlock_irqrestore(&hsotg->lock, flags);
+		if (hsotg->gadget.state == USB_STATE_CONFIGURED)
+			dev_info(hsotg->dev, "apple: configured after %d retries\n",
+				 dwc2_apple_retries);
+		return;
+	}
+
+	slow = ++dwc2_apple_retries > DWC2_APPLE_RETRY_LIMIT;
+
+	/*
+	 * An address means the host is partway through and the descriptor
+	 * reads are still to come, so leave it alone and look again later.
+	 * Restarting here cost whole sessions that were about to configure.
+	 */
+	if (dwc2_readl(hsotg, DCFG) & DCFG_DEVADDR_MASK) {
+		spin_unlock_irqrestore(&hsotg->lock, flags);
+		if (!slow)
+			dev_info(hsotg->dev, "apple: addressed, waiting (pass %d)\n",
+				 dwc2_apple_retries);
+		goto again;
+	}
+
+	/* As udc_stop and udc_start, with the gadget driver left bound. */
+	hsotg->enabled = 0;
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	disable_irq(hsotg->irq);
+	if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL) {
+		dwc2_lowlevel_hw_disable(hsotg);
+		dwc2_lowlevel_hw_enable(hsotg);
+	}
+	spin_lock_irqsave(&hsotg->lock, flags);
+	dwc2_hsotg_init(hsotg);
+	dwc2_hsotg_core_init_disconnected(hsotg, false);
+	dwc2_apple_connect(hsotg);
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+	enable_irq(hsotg->irq);
+
+	if (!slow)
+		dev_info(hsotg->dev, "apple: no address, restart %d\n",
+			 dwc2_apple_retries);
+	else if (dwc2_apple_retries == DWC2_APPLE_RETRY_LIMIT + 1)
+		dev_warn(hsotg->dev, "apple: not configured, retrying every %d s\n",
+			 DWC2_APPLE_SLOW_DELAY_MS / 1000);
+
+again:
+	queue_delayed_work(system_dfl_wq, &dwc2_apple_retry_work,
+			   msecs_to_jiffies(slow ? DWC2_APPLE_SLOW_DELAY_MS :
+						   DWC2_APPLE_RETRY_DELAY_MS));
+}
+
+/* A bus reset, in the interrupt handler under hsotg->lock. */
+static void dwc2_apple_restart(struct dwc2_hsotg *hsotg)
+{
+	if (hsotg == dwc2_apple_hsotg && !dwc2_apple_active)
+		dwc2_apple_schedule();
+}
+
 /**
  * dwc2_hsotg_udc_start - prepare the udc for work
  * @gadget: The usb gadget state
@@ -4577,6 +4739,13 @@ static int dwc2_hsotg_udc_start(struct usb_gadget *gadget,
 	}
 
 	hsotg->enabled = 0;
+
+	if (of_device_is_compatible(hsotg->dev->of_node, "apple,dwc2")) {
+		dwc2_apple_connect(hsotg);
+		dwc2_apple_hsotg = hsotg;
+		dwc2_apple_schedule();
+	}
+
 	spin_unlock_irqrestore(&hsotg->lock, flags);
 
 	gadget->sg_supported = using_desc_dma(hsotg);
@@ -4705,6 +4874,18 @@ static int dwc2_hsotg_pullup(struct usb_gadget *gadget, int is_on)
 		/* Enable ACG feature in device mode,if supported */
 		dwc2_enable_acg(hsotg);
 		dwc2_hsotg_core_connect(hsotg);
+
+		/*
+		 * Nothing in the peripheral only path ever sets the global
+		 * interrupt enable. dwc2_enable_global_interrupts() is reached
+		 * from hcd.c, or from the core_intr.c handlers, which cannot
+		 * run until interrupts already work. With dr_mode =
+		 * "peripheral" this platform never goes near the HCD, so
+		 * GAHBCFG stays 0, dwc2_read_common_intr() returns 0 for every
+		 * interrupt, and USBRst and EnumDone are never handled, so
+		 * enumeration cannot complete.
+		 */
+		dwc2_set_bit(hsotg, GAHBCFG, GAHBCFG_GLBL_INTR_EN);
 	} else {
 		dwc2_hsotg_core_disconnect(hsotg);
 		dwc2_hsotg_disconnect(hsotg);
