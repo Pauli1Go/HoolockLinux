@@ -2009,6 +2009,20 @@ static int __maybe_unused tps6598x_suspend(struct device *dev)
 	if (!client->irq)
 		cancel_delayed_work_sync(&tps->wq_poll);
 
+	/*
+	 * The CD321x reads its power status every two seconds; asleep, the I2C
+	 * bus is powered down and such a read hangs the machine. Without
+	 * wakeup the interrupt has to be off for the same reason.
+	 */
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		if (!tps->wakeup && client->irq)
+			disable_irq(client->irq);
+		cancel_delayed_work_sync(&cd321x->power_work);
+		cancel_delayed_work_sync(&cd321x->update_work);
+	}
+
 	return 0;
 }
 
@@ -2039,6 +2053,15 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 	if (!client->irq)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,
 				   msecs_to_jiffies(POLL_INTERVAL));
+
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		if (!tps->wakeup && client->irq)
+			enable_irq(client->irq);
+		/* a change while asleep still holds the level interrupt and is handled now */
+		schedule_delayed_work(&cd321x->power_work, msecs_to_jiffies(500));
+	}
 
 	return 0;
 }
