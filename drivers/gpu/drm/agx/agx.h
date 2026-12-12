@@ -93,6 +93,10 @@ struct agx_device {
 		u32 seq;	/* next command slot */
 	} rn;
 	bool wedged;
+	/* firmware status block and fault info, see agx_recover() */
+	u32 fwst, fault_info, faults;
+	unsigned long recovered;
+	struct mutex rec_lock;
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
