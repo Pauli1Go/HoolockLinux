@@ -4,6 +4,7 @@ config DRM_APPLE_DISPEXT
 	tristate "Apple A12Z external display (DisplayPort over USB-C)"
 	depends on DRM && OF && SND
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on IOMMU_SUPPORT
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_KMS_HELPER
 	select IOMMU_IO_PGTABLE_DART
@@ -18,6 +19,7 @@ config DRM_APPLE_H11P
 	tristate "Apple H11P display pipe"
 	depends on DRM && OF
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on BACKLIGHT_CLASS_DEVICE || BACKLIGHT_CLASS_DEVICE=n
 	select DRM_CLIENT_SELECTION
 	select DRM_GEM_DMA_HELPER
 	select DRM_KMS_HELPER

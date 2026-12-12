@@ -182,6 +182,8 @@ struct apple_h11p {
 	u8 dp_alpm;		/* 0x116 */
 	u8 dp_agile[3];		/* 0x451..0x453 (panel vendor) */
 	u32 tx_pattern;		/* transmitter pattern register in normal operation */
+	/* end of the current panel power-on or probe snapshot; 0: none, see apple_h11p_expired() */
+	ktime_t aux_deadline;
 };
 
 /*
@@ -192,6 +194,12 @@ struct apple_h11p {
  */
 static unsigned int flip_delay = 1;
 module_param(flip_delay, uint, 0644);
+
+/* read once and bounded: 0 behaves as 1, and a held event must not wait for ever */
+static unsigned int apple_h11p_flip_delay(void)
+{
+	return clamp(READ_ONCE(flip_delay), 1U, 8U);
+}
 
 /*
  * The pipe takes a new surface address the moment it is committed, not at
@@ -216,16 +224,18 @@ module_param(commit_gap_ms, uint, 0644);
 
 static void apple_h11p_commit_gap(struct apple_h11p *h11p)
 {
-	s64 since = ktime_ms_delta(ktime_get(), h11p->last_commit);
+	s64 since = ktime_ms_delta(ktime_get(), READ_ONCE(h11p->last_commit));
+	unsigned int gap = min(READ_ONCE(commit_gap_ms), 200U);
 
-	if (since >= 0 && since < commit_gap_ms)
-		msleep(commit_gap_ms - since);
+	if (since >= 0 && since < gap)
+		msleep(gap - since);
 }
 
+/* also called from the frame interrupt */
 static void apple_h11p_commit(struct apple_h11p *h11p)
 {
 	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
-	h11p->last_commit = ktime_get();
+	WRITE_ONCE(h11p->last_commit, ktime_get());
 }
 
 static void apple_h11p_write_flip(struct apple_h11p *h11p, u32 surface,
@@ -329,9 +339,9 @@ static void apple_h11p_send_event(struct drm_simple_display_pipe *pipe)
 	crtc->state->event = NULL;
 	if (drm_crtc_vblank_get(crtc) != 0) {
 		drm_crtc_send_vblank_event(crtc, event);
-	} else if (flip_delay > 1 && !to_h11p(drm)->held_event) {
+	} else if (apple_h11p_flip_delay() > 1 && !to_h11p(drm)->held_event) {
 		to_h11p(drm)->held_event = event;
-		to_h11p(drm)->held_count = flip_delay;
+		to_h11p(drm)->held_count = apple_h11p_flip_delay();
 	} else {
 		drm_crtc_arm_vblank_event(crtc, event);
 	}
@@ -512,24 +522,13 @@ static void apple_h11p_set_degamma(struct apple_h11p *h11p)
 	apple_h11p_commit(h11p);
 }
 
-static struct apple_h11p *apple_h11p_the_one;
-
-static int apple_h11p_degamma_set(const char *val, const struct kernel_param *kp)
-{
-	int ret = param_set_bool(val, kp);
-
-	if (!ret && apple_h11p_the_one && !apple_h11p_the_one->gated && !apple_h11p_the_one->panel_is_off) {
-		apple_h11p_commit_gap(apple_h11p_the_one);
-		apple_h11p_set_degamma(apple_h11p_the_one);
-	}
-	return ret;
-}
-
-static const struct kernel_param_ops apple_h11p_degamma_ops = {
-	.set = apple_h11p_degamma_set,
-	.get = param_get_bool,
-};
-module_param_cb(degamma, &apple_h11p_degamma_ops, &degamma, 0644);
+/*
+ * Read-only at runtime: rewriting the tables from sysfs would race the frame
+ * interrupt's commits and the clock gating of the chain. Set it on the
+ * kernel command line instead.
+ */
+module_param(degamma, bool, 0444);
+MODULE_PARM_DESC(degamma, "Decode sRGB in the plane on linear panels (default: on)");
 
 static void apple_h11p_scanout(struct apple_h11p *h11p, bool on)
 {
@@ -570,6 +569,19 @@ module_param(panel_off_delay_ms, uint, 0644);
 static bool panel_keep_scanout = true;
 module_param(panel_keep_scanout, bool, 0644);
 
+/*
+ * Bringing the panel back runs inside an atomic commit with the modeset locks
+ * held. However the AUX channel misbehaves, it must not take longer than this
+ * in total; afterwards every AUX wait gives up at once and the power-on
+ * reports a failed link.
+ */
+#define H11P_PANEL_ON_TIMEOUT_MS	5000
+
+static bool apple_h11p_expired(struct apple_h11p *h11p)
+{
+	return h11p->aux_deadline && ktime_after(ktime_get(), h11p->aux_deadline);
+}
+
 static int apple_h11p_aux_once(struct apple_h11p *h11p, u8 cmd, u32 addr,
 			       const u8 *out, u8 *in, int len, u8 *reply)
 {
@@ -589,7 +601,7 @@ static int apple_h11p_aux_once(struct apple_h11p *h11p, u8 cmd, u32 addr,
 	writel(3, t + 0x3dc);
 	writel((readl(t + 0x7a4) & ~2) | (len ? 0 : 2), t + 0x7a4);
 	writel(readl(t + 0x7a4) | 1, t + 0x7a4);
-	for (i = 0; i < 500 && (readl(t + 0x7a4) & 1); i++)
+	for (i = 0; i < 500 && (readl(t + 0x7a4) & 1) && !apple_h11p_expired(h11p); i++)
 		usleep_range(1000, 1200);
 	sta = readl(t + 0x780);
 	ints = readl(t + 0x3dc);
@@ -616,6 +628,8 @@ static int apple_h11p_aux(struct apple_h11p *h11p, u8 cmd, u32 addr,
 	u8 reply = 0;
 
 	for (k = 0; k < 8; k++) {
+		if (k && apple_h11p_expired(h11p))
+			return -ETIMEDOUT;
 		ret = apple_h11p_aux_once(h11p, cmd, addr, out, in, len, &reply);
 		if (ret >= 0 && !(reply & 0xf))
 			return ret == len ? 0 : -EIO;
@@ -680,7 +694,7 @@ static int apple_h11p_panel_link(struct apple_h11p *h11p)
 	/* the timing controller answers a few milliseconds after its supply is back */
 	for (i = 0; i < 100; i++) {
 		ret = apple_h11p_dpcd_read(h11p, 0x000, &v, 1);
-		if (!ret)
+		if (!ret || apple_h11p_expired(h11p))
 			break;
 		usleep_range(5000, 6000);
 	}
@@ -710,6 +724,8 @@ static int apple_h11p_panel_link(struct apple_h11p *h11p)
 		usleep_range(10000, 11000);
 		if (apple_h11p_link_ok(h11p))
 			return 0;
+		if (apple_h11p_expired(h11p))
+			return -ETIMEDOUT;
 	}
 	return -ENOLINK;
 }
@@ -736,6 +752,17 @@ module_param(gate_delay_ms, uint, 0644);
 static unsigned int gate_step_ms = 20;
 module_param(gate_step_ms, uint, 0644);
 
+/* the two above, bounded: a mistyped value must not stall commits or suspend */
+static unsigned int apple_h11p_gate_delay_ms(void)
+{
+	return min(READ_ONCE(gate_delay_ms), 10000U);
+}
+
+static unsigned int apple_h11p_gate_step_ms(void)
+{
+	return min(READ_ONCE(gate_step_ms), 1000U);
+}
+
 static void apple_h11p_unmap(void *p)
 {
 	iounmap((void __iomem *)p);
@@ -754,8 +781,8 @@ static void apple_h11p_ps_set(struct apple_h11p *h11p, int idx, u32 state)
 		usleep_range(500, 600);
 	if (((readl(a) >> 4) & 0xf) != state)
 		dev_warn(h11p->drm.dev, "power state %d stays at %08x\n", idx, readl(a));
-	if (gate_step_ms)
-		msleep(gate_step_ms);
+	if (apple_h11p_gate_step_ms())
+		msleep(apple_h11p_gate_step_ms());
 }
 
 /*
@@ -863,7 +890,8 @@ static void apple_h11p_panel_off(struct apple_h11p *h11p)
 	h11p->panel_off_time = ktime_get();
 	h11p->panel_is_off = true;
 	if (h11p->ps && panel_gate)
-		schedule_delayed_work(&h11p->gate_work, msecs_to_jiffies(gate_delay_ms));
+		schedule_delayed_work(&h11p->gate_work,
+				      msecs_to_jiffies(apple_h11p_gate_delay_ms()));
 }
 
 static void apple_h11p_panel_on(struct apple_h11p *h11p)
@@ -874,9 +902,13 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
 
 	if (!h11p->panel_is_off)
 		return;
+	h11p->aux_deadline = ktime_add_ms(ktime_get(), H11P_PANEL_ON_TIMEOUT_MS);
 	cancel_delayed_work_sync(&h11p->gate_work);
 	apple_h11p_ungate(h11p);
 	for (try = 0; try < 3; try++) {
+		/* out of time: report the last failure, the supply is switched on below */
+		if (try && apple_h11p_expired(h11p))
+			break;
 		/* the supply has to be off for half a second before it may return */
 		off = ktime_ms_delta(ktime_get(), h11p->panel_off_time);
 		if (off < 500)
@@ -895,7 +927,19 @@ static void apple_h11p_panel_on(struct apple_h11p *h11p)
 	}
 	if (ret)	/* leave it powered: a later training attempt may still work */
 		gpiod_set_value_cansleep(h11p->panel_supply, 1);
+	h11p->aux_deadline = 0;
 	h11p->panel_is_off = false;
+}
+
+/*
+ * For unbind and reboot: whoever drives the display next (a rebound driver,
+ * a kexec'd kernel) must not find the chain clock gated, the panel without
+ * supply or the interrupt disabled. Ungating also re-enables the interrupt.
+ */
+static void apple_h11p_restore_chain(struct apple_h11p *h11p)
+{
+	cancel_delayed_work_sync(&h11p->gate_work);
+	apple_h11p_panel_on(h11p);
 }
 
 /* The tables and the bypass word stay as they are while the plane is off; this is for testing only. */
@@ -962,8 +1006,9 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 		apple_h11p_scanout(h11p, false);
 		apple_h11p_commit(h11p);
 	}
-	if (panel_off_delay_ms)
-		msleep(panel_off_delay_ms);
+	/* only where the supply is really switched below */
+	if (h11p->panel_supply && panel_power && panel_off_delay_ms)
+		msleep(min(READ_ONCE(panel_off_delay_ms), 1000U));
 	apple_h11p_panel_off(h11p);
 }
 
@@ -1003,7 +1048,7 @@ static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
 				h11p->next_format != h11p->live_format;
 			if (crtc->state->event) {
 				h11p->held_event = crtc->state->event;
-				h11p->held_count = max(flip_delay, 1U);
+				h11p->held_count = apple_h11p_flip_delay();
 				crtc->state->event = NULL;
 				spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
 				return;
@@ -1285,6 +1330,34 @@ static int apple_h11p_probe(struct platform_device *pdev)
 		return PTR_ERR(h11p->write);
 
 	/*
+	 * Panel power is optional: it needs the transmitter's registers, the
+	 * supply switch and a link whose configuration can be read back (done
+	 * further down). The switch sits behind the SMC, which may come up after
+	 * this driver, so it is taken here, before anything is written and
+	 * before simpledrm is removed: a deferral leaves the screen as it is.
+	 * Any other error only turns the feature off.
+	 */
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "dptx")) {
+		void __iomem *tx = devm_platform_ioremap_resource_byname(pdev, "dptx");
+
+		if (IS_ERR(tx)) {
+			dev_warn(&pdev->dev, "no transmitter registers (%d), no panel power\n",
+				 (int)PTR_ERR(tx));
+		} else {
+			h11p->tx = tx;
+			h11p->panel_supply = devm_gpiod_get_optional(&pdev->dev, "panel-supply",
+								     GPIOD_OUT_HIGH);
+			if (IS_ERR(h11p->panel_supply)) {
+				ret = PTR_ERR(h11p->panel_supply);
+				h11p->panel_supply = NULL;
+				if (ret == -EPROBE_DEFER)
+					return dev_err_probe(&pdev->dev, ret, "no panel supply switch\n");
+				dev_warn(&pdev->dev, "no panel supply switch (%d), no panel power\n", ret);
+			}
+		}
+	}
+
+	/*
 	 * Every disp0 domain is already on, left that way by iBoot, and until
 	 * now simpledrm was what kept them there. It goes away further down,
 	 * so this has to hold them before that happens, and attaching is not
@@ -1328,7 +1401,6 @@ static int apple_h11p_probe(struct platform_device *pdev)
 
 	h11p->has_degamma = of_property_read_bool(pdev->dev.of_node,
 						  "apple,linear-panel");
-	apple_h11p_the_one = h11p;
 	apple_h11p_set_degamma(h11p);
 	if (!of_property_read_u32(pdev->dev.of_node, "apple,idle-subframes",
 				  &idle) && idle <= 8) {
@@ -1399,42 +1471,31 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "could not take the screen\n");
 
-	/*
-	 * Panel power is optional: it needs the transmitter's registers, the
-	 * supply switch and a link whose configuration can be read back.
-	 */
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "dptx")) {
-		h11p->tx = devm_platform_ioremap_resource_byname(pdev, "dptx");
-		if (IS_ERR(h11p->tx))
-			return PTR_ERR(h11p->tx);
-		h11p->panel_supply = devm_gpiod_get_optional(&pdev->dev, "panel-supply",
-							     GPIOD_OUT_HIGH);
-		if (IS_ERR(h11p->panel_supply))
-			return dev_err_probe(&pdev->dev, PTR_ERR(h11p->panel_supply),
-					     "no panel supply switch\n");
-		if (h11p->panel_supply) {
-			ret = apple_h11p_panel_snapshot(h11p);
-			if (ret) {
-				dev_warn(&pdev->dev, "panel link not readable (%d), its supply stays on\n", ret);
-				h11p->panel_supply = NULL;
-			} else {
-				struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ps");
+	/* panel power, see the top of probe: the boot loader's link configuration */
+	if (h11p->panel_supply) {
+		h11p->aux_deadline = ktime_add_ms(ktime_get(), H11P_PANEL_ON_TIMEOUT_MS);
+		ret = apple_h11p_panel_snapshot(h11p);
+		h11p->aux_deadline = 0;
+		if (ret) {
+			dev_warn(&pdev->dev, "panel link not readable (%d), its supply stays on\n", ret);
+			h11p->panel_supply = NULL;
+		} else {
+			struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ps");
 
-				/*
-				 * Inside the power manager's register block, so not claimed.
-				 * Non-posted like all MMIO of this SoC: a write through a
-				 * plain ioremap() hangs the machine.
-				 */
-				if (r && resource_size(r) >= 8 * H11P_PS_COUNT) {
-					h11p->ps = ioremap_np(r->start, resource_size(r));
-					if (h11p->ps && devm_add_action_or_reset(&pdev->dev, apple_h11p_unmap,
-										  (void *)h11p->ps))
-						h11p->ps = NULL;
-				}
-				dev_info(&pdev->dev, "panel power: link %02x %02x, alpm %02x%s\n",
-					 h11p->dp_link[0], h11p->dp_link[1], h11p->dp_alpm,
-					 h11p->ps ? ", chain clock gating" : "");
+			/*
+			 * Inside the power manager's register block, so not claimed.
+			 * Non-posted like all MMIO of this SoC: a write through a
+			 * plain ioremap() hangs the machine.
+			 */
+			if (r && resource_size(r) >= 8 * H11P_PS_COUNT) {
+				h11p->ps = ioremap_np(r->start, resource_size(r));
+				if (h11p->ps && devm_add_action_or_reset(&pdev->dev, apple_h11p_unmap,
+									  (void *)h11p->ps))
+					h11p->ps = NULL;
 			}
+			dev_info(&pdev->dev, "panel power: link %02x %02x, alpm %02x%s\n",
+				 h11p->dp_link[0], h11p->dp_link[1], h11p->dp_alpm,
+				 h11p->ps ? ", chain clock gating" : "");
 		}
 	}
 
@@ -1453,7 +1514,24 @@ static void apple_h11p_remove(struct platform_device *pdev)
 
 	drm_dev_unplug(&h11p->drm);
 	drm_atomic_helper_shutdown(&h11p->drm);
-	cancel_delayed_work_sync(&h11p->gate_work);
+	apple_h11p_restore_chain(h11p);
+	/*
+	 * The plane may have been left fetching for the panel power path; the
+	 * buffers go away with the device, so stop it as a disable without
+	 * panel power does.
+	 */
+	apple_h11p_commit_gap(h11p);
+	apple_h11p_scanout(h11p, false);
+	apple_h11p_commit(h11p);
+}
+
+static void apple_h11p_shutdown(struct platform_device *pdev)
+{
+	struct apple_h11p *h11p = platform_get_drvdata(pdev);
+
+	/* hand over a chain that is clocked, with the panel powered */
+	if (h11p)
+		apple_h11p_restore_chain(h11p);
 }
 
 static int apple_h11p_suspend(struct device *dev)
@@ -1463,7 +1541,7 @@ static int apple_h11p_suspend(struct device *dev)
 
 	/* the chain should sleep too: do now what the delayed work would have done later */
 	if (!ret && cancel_delayed_work_sync(&h11p->gate_work)) {
-		msleep(gate_delay_ms);
+		msleep(apple_h11p_gate_delay_ms());
 		apple_h11p_gate(h11p);
 	}
 	return ret;
@@ -1487,6 +1565,7 @@ MODULE_DEVICE_TABLE(of, apple_h11p_of_table);
 static struct platform_driver apple_h11p_platform_driver = {
 	.probe = apple_h11p_probe,
 	.remove = apple_h11p_remove,
+	.shutdown = apple_h11p_shutdown,
 	.driver = {
 		.name = "apple-h11p",
 		.of_match_table = apple_h11p_of_table,

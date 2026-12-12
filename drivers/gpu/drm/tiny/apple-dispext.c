@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Paul Praschl
+ *
  * External display of the Apple A12Z (T8027): second display pipe (dispext0),
  * its DART, the Analogix DisplayPort transmitter and the LPDP PHY behind the
  * USB-C port's DisplayPort alternate mode.
  *
- * Everything here was measured in RUN533 (tools/dpout/dp.py is the userspace
- * prototype the bring-up followed step by step). The device tree node
+ * Everything here was measured on the hardware, following a userspace
+ * prototype of the same sequence step by step. The device tree node
  * "apple,t8027-dispext" gives the frame interrupt and the audio DMA channel;
  * the register blocks are still fixed addresses, and the PMGR domains and the
  * video PLL are driven directly, because the chain has to be power cycled as a
@@ -109,13 +111,13 @@ static int hpm_bus;
 module_param(hpm_bus, int, 0444);
 /* bring-up aid: 0 = map only, 1 = also detect (power, AUX), 2 = everything */
 static unsigned int stage = 2;
-module_param(stage, uint, 0644);
+module_param(stage, uint, 0444);
 /* bring-up aid: how far power-on goes (1 domains, 2 reset, 3 PHY init, 4 PHY rate, 5 transmitter) */
 static unsigned int pstage = 5;
-module_param(pstage, uint, 0644);
+module_param(pstage, uint, 0444);
 /* bring-up aid: pause in ms after each traced power-on step, so that the kernel log can be read out before the next */
 static unsigned int pslow;
-module_param(pslow, uint, 0644);
+module_param(pslow, uint, 0444);
 #define TRACE(fmt, ...) do { if (pslow) { pr_info("dispext: " fmt "\n", ##__VA_ARGS__); msleep(pslow); } } while (0)
 /* symbol errors per 100 ms a freshly trained link may show before it is trained again */
 static unsigned int max_link_errors = 100;
@@ -125,27 +127,33 @@ module_param(max_link_errors, uint, 0644);
  * old one has been retired: it reports the display as gone, powers the chain down and never touches it again.
  */
 static bool retire;
-module_param(retire, bool, 0644);
+module_param(retire, bool, 0444);
 /* pauses the userspace prototype had implicitly: after power-off, and between power-on and training */
 static unsigned int off_ms = 500;
-module_param(off_ms, uint, 0644);
+module_param(off_ms, uint, 0444);
 static unsigned int settle_ms = 1000;
-module_param(settle_ms, uint, 0644);
+module_param(settle_ms, uint, 0444);
 /*
  * Pause after each register step of the power-on sequence. The userspace prototype was slow enough to give
  * every reset pulse tens of microseconds; at kernel speed the pulses are nanoseconds.
  */
 static unsigned int op_us = 100;
-module_param(op_us, uint, 0644);
+module_param(op_us, uint, 0444);
 /*
  * Bring-up switches for the power-on sequence, changeable between attempts:
  * bit 0: start the PHY PLL before the first AUX transfer; bit 1: AUX block set up as in the userspace
  * prototype (retry register bits cleared, all transmitter channels powered) instead of Apple's values.
  */
-static unsigned int compat = 3;	/* Apple's AUX values alone gave no answer from the sink (RUN533, build 10) */
-module_param(compat, uint, 0644);
+static unsigned int compat = 3;	/* Apple's AUX values alone gave no answer from the sink */
+module_param(compat, uint, 0444);
 static bool force_connected;
 module_param(force_connected, bool, 0644);
+/*
+ * The parameters above that change the power-on sequence, its pauses or the
+ * retire state are read-only at runtime (set them at load time): changed
+ * under a running chain they could leave it fetching from buffers that are
+ * already released, or stretch an enable far beyond its deadline.
+ */
 
 struct dispext {
 	struct drm_device drm;
@@ -176,7 +184,7 @@ struct dispext {
 	u32 flip_surface, flip_stride;
 	struct completion flip_done;
 	unsigned int missed_irqs;
-	/* audio: SIO channel into the transmitter's FIFO, see analysis/dpout/dp-audio-findings.md */
+	/* audio: SIO channel into the transmitter's FIFO, see dispext_audio_hw_start() */
 	struct dma_chan *audio_chan;
 	struct snd_card *card;
 	bool audio_on;
@@ -195,11 +203,26 @@ struct dispext {
 	u8 rate, lanes;
 	u32 stride, width, height;	/* of the running scanout */
 	int link_errors;
+	/* end of the current enable, under lock; 0: none, see dispext_expired() */
+	ktime_t deadline;
 };
 
 static struct dispext *to_dispext(struct drm_device *drm)
 {
 	return container_of(drm, struct dispext, drm);
+}
+
+/*
+ * An enable (also the one system resume does) runs inside an atomic commit
+ * with the modeset locks held. Link training with its power cycles must not
+ * hold it longer than this; afterwards every AUX wait gives up at once and
+ * the enable fails as a link that does not train.
+ */
+#define DISPEXT_ENABLE_TIMEOUT_MS	15000
+
+static bool dispext_expired(struct dispext *x)
+{
+	return x->deadline && ktime_after(ktime_get(), x->deadline);
 }
 
 static void rmw(void __iomem *a, u32 mask, u32 val)
@@ -296,7 +319,7 @@ static void dispext_phy_lanes_off(struct dispext *x)
 
 /*
  * Power, transmitter and PHY up to a working AUX channel, in the order of
- * Apple's controller (power-on 0x82e2cd4, AUX setup 0x82e2fa4). No link rate
+ * Apple's controller (its power-on, then its AUX setup). No link rate
  * yet: all lanes off, serdes FIFO and link clock domain held in reset.
  */
 static int dispext_power_on(struct dispext *x)
@@ -336,7 +359,7 @@ static int dispext_power_on(struct dispext *x)
 	dispext_replay(x, dispext_phy_init);
 	/*
 	 * The PHY PLL has to run for AUX: with the rate left for later (Apple's
-	 * order, tried in RUN533) the sink did not answer. Training sets the
+	 * order, tried on the hardware) the sink did not answer. Training sets the
 	 * rate again with the FIFO held in reset.
 	 */
 	if (compat & 1) {
@@ -375,7 +398,7 @@ static int dispext_power_on(struct dispext *x)
  * tree, so every swing/pre-emphasis level uses the driver's default: margin
  * 0.5, no de-emphasis. The register values follow from the impedance
  * calibration code. Left at reset (0) the lanes run at full amplitude, which
- * gave links with tens of thousands of symbol errors per second (RUN533).
+ * gave links with tens of thousands of symbol errors per second.
  * All values in quarters.
  */
 static void dispext_drive_levels(struct dispext *x)
@@ -424,7 +447,7 @@ static int dispext_aux_once(struct dispext *x, u8 cmd, u32 addr, const u8 *out, 
 	writel(3, x->t + 0x3dc);
 	rmw(x->t + 0x7a4, 2, len ? 0 : 2);
 	rmw(x->t + 0x7a4, 0, 1);
-	for (i = 0; i < 500 && (readl(x->t + 0x7a4) & 1); i++)
+	for (i = 0; i < 500 && (readl(x->t + 0x7a4) & 1) && !dispext_expired(x); i++)
 		usleep_range(1000, 1200);
 	sta = readl(x->t + 0x780);
 	ints = readl(x->t + 0x3dc);
@@ -450,6 +473,8 @@ static int dispext_aux(struct dispext *x, u8 cmd, u32 addr, const u8 *out, u8 *i
 	u8 reply = 0;
 
 	for (k = 0; k < 8; k++) {
+		if (k && dispext_expired(x))
+			return -ETIMEDOUT;
 		ret = dispext_aux_once(x, cmd, addr, out, in, len, &reply);
 		if (ret >= 0 && !(reply & 0xf))
 			return ret;
@@ -533,8 +558,8 @@ static void dispext_adjust(struct dispext *x, const u8 *st, u8 lanes)
 
 /*
  * Link rate, lane count and training in the order of Apple's driver
- * (IODisplayPortFamily state machine, controller 0x830a6b0 / 0x830a4dc,
- * pattern 0x83120e8): the sink is told first, the serdes FIFO and link clock
+ * (IODisplayPortFamily state machine, its link controller and training
+ * pattern steps): the sink is told first, the serdes FIFO and link clock
  * domain are held in reset while the PHY changes rate and the lane count is
  * set, and the PHY lanes are switched on only once TPS1 is running.
  */
@@ -639,7 +664,7 @@ fail:
 
 /*
  * Symbol errors the sink counts in 100 ms on the worst active lane. Training
- * results vary from run to run on this PHY (RUN533: a few errors per second
+ * results vary from run to run on this PHY (measured: a few errors per second
  * or more than 30000), so a trained link is measured before it is used.
  */
 static int dispext_link_errors(struct dispext *x)
@@ -685,6 +710,8 @@ static int dispext_link_try(struct dispext *x, u8 rate, u8 lanes)
 	int try, ret = -EIO;
 
 	for (try = 0; try < 3; try++) {
+		if (try && dispext_expired(x))
+			return ret;
 		dispext_power_off(x);
 		msleep(100);
 		ret = dispext_power_on(x);
@@ -1282,7 +1309,7 @@ static int dispext_start_at(struct dispext *x, const struct dispext_timing *tm, 
  * (highest rate and lane count first) gets up to two starts; the first one
  * whose symbol error rate, measured with the stream running, is acceptable
  * is kept. If none is, the cleanest one seen is started again: a link that
- * trains is not necessarily usable (RUN533: one lane with more than 30000
+ * trains is not necessarily usable (measured: one lane with more than 30000
  * errors per second at 5.4 Gbit/s, clean at 2.7).
  */
 static int dispext_start(struct dispext *x, const struct dispext_timing *tm, unsigned int bpc)
@@ -1291,13 +1318,17 @@ static int dispext_start(struct dispext *x, const struct dispext_timing *tm, uns
 	u64 need = (u64)tm->hz * bpc * 3;
 	u8 lanes, maxr = dispext_max_rate(x), best_rate = 0, best_lanes = 0;
 	int r, try, ret = -ENOLINK, best = INT_MAX;
+	bool up = false;	/* the last start left a stream running */
 
 	for (lanes = dispext_max_lanes(x); lanes; lanes >>= 1) {
 		for (r = 0; r < ARRAY_SIZE(rates); r++) {
 			if (rates[r] > maxr || dispext_link_bps(rates[r], lanes) < need)
 				continue;
 			for (try = 0; try < 2; try++) {
+				if (dispext_expired(x))
+					goto out_of_time;
 				ret = dispext_start_at(x, tm, bpc, rates[r], lanes);
+				up = !ret;
 				if (ret)
 					break;
 				drm_dbg(&x->drm, "rate %#x, %u lanes: %d symbol errors in 100 ms\n",
@@ -1312,9 +1343,18 @@ static int dispext_start(struct dispext *x, const struct dispext_timing *tm, uns
 			}
 		}
 	}
-	if (best_rate)
+	if (!best_rate)
+		return ret;
+	if (!dispext_expired(x))
 		return dispext_start_at(x, tm, bpc, best_rate, best_lanes);
-	return ret;
+out_of_time:
+	/* a stream that runs is kept, even with symbol errors; otherwise the link failed */
+	if (up) {
+		drm_warn(&x->drm, "out of time for link training, keeping rate %#x, %u lanes\n",
+			 x->rate, x->lanes);
+		return 0;
+	}
+	return ret ? ret : -ETIMEDOUT;
 }
 
 static void dispext_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc_state *crtc_state,
@@ -1342,7 +1382,9 @@ static void dispext_enable(struct drm_simple_display_pipe *pipe, struct drm_crtc
 			drm_err(&x->drm, "cannot map the first frame: %d\n", ret);
 		}
 	}
+	x->deadline = ktime_add_ms(ktime_get(), DISPEXT_ENABLE_TIMEOUT_MS);
 	ret = dispext_start(x, &tm, bpc);
+	x->deadline = 0;
 	if (ret) {
 		drm_err(&x->drm, "cannot start %ux%u: %d\n", tm.ha, tm.va, ret);
 		dispext_slots_drop(x);
@@ -1659,7 +1701,7 @@ static void dispext_hpd_work(struct work_struct *work)
 		} else if (!x->running) {
 			/*
 			 * Adapters with a converter report their final capabilities
-			 * only once they know the display behind them (RUN533: 1440p
+			 * only once they know the display behind them (seen: 1440p
 			 * was missing after plugging); a change is a hot plug event.
 			 */
 			u8 caps[16];
@@ -1676,28 +1718,6 @@ static void dispext_hpd_work(struct work_struct *work)
 	dispext_audio_hotplug(x);
 	schedule_delayed_work(&x->hpd_work, HZ);
 }
-
-/* bring-up aid: echo <psidx> > parameters/poke prints the seven power state words and switches that one on */
-static struct dispext *dispext_the_one;
-static int dispext_poke(const char *val, const struct kernel_param *kp)
-{
-	struct dispext *x = dispext_the_one;
-	unsigned int i, idx;
-
-	if (!x || kstrtouint(val, 0, &idx))
-		return -EINVAL;
-	for (i = PS_FIRST; i <= PS_LAST; i++)
-		pr_info("dispext: ps %u = %08x\n", i, readl(x->ps + 8 * i));
-	if (idx >= PS_FIRST && idx <= PS_LAST) {
-		msleep(1500);
-		rmw(x->ps + 8 * idx, 0, 0xf);
-		msleep(10);
-		pr_info("dispext: ps %u now %08x\n", idx, readl(x->ps + 8 * idx));
-	}
-	return 0;
-}
-static const struct kernel_param_ops dispext_poke_ops = { .set = dispext_poke };
-module_param_cb(poke, &dispext_poke_ops, NULL, 0200);
 
 /* ---- audio ---- */
 
@@ -1949,6 +1969,8 @@ static void dispext_audio_card_free(struct snd_card *card)
 	x->cards_alive--;
 	dispext_audio_chan_put(x);
 	mutex_unlock(&x->lock);
+	/* the card held the device: it may be gone (unbound) by now */
+	drm_dev_put(&x->drm);
 }
 
 static void dispext_audio_remove(struct dispext *x)
@@ -1983,6 +2005,11 @@ static int dispext_audio_card_add(struct dispext *x)
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV_IRAM, x->audio_chan->device->dev,
 				       64 * 1024, 512 * 1024);
 	card->private_data = x;
+	/*
+	 * A card that is still open outlives an unbind; its callbacks use x, so
+	 * it keeps the device until it is freed (dispext_audio_card_free).
+	 */
+	drm_dev_get(&x->drm);
 	card->private_free = dispext_audio_card_free;
 	mutex_lock(&x->lock);
 	x->cards_alive++;
@@ -2044,6 +2071,11 @@ static void __iomem *dispext_map(struct device *dev, phys_addr_t phys, size_t si
 static const u32 dispext_formats[] = { DRM_FORMAT_XRGB8888 };
 static const u64 dispext_modifiers[] = { DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID };
 
+static void dispext_audio_release(void *data)
+{
+	dispext_audio_remove(data);
+}
+
 static void dispext_free_pgt(void *data)
 {
 	struct dispext *x = data;
@@ -2078,6 +2110,8 @@ static int dispext_probe(struct platform_device *pdev)
 	x->dart = dispext_map(&pdev->dev, DART_BASE, 0x4000);
 	x->t = dispext_map(&pdev->dev, DPTX_BASE, 0x4000);
 	x->p = dispext_map(&pdev->dev, PHY_BASE, 0x4000);
+	if (!x->ps || !x->pll || !x->clk || !x->d || !x->dart || !x->t || !x->p)
+		return dev_err_probe(&pdev->dev, -ENOMEM, "cannot map the registers\n");
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
 	if (ret)
 		return ret;
@@ -2118,15 +2152,19 @@ static int dispext_probe(struct platform_device *pdev)
 		return ret;
 	if (ret)
 		drm_warn(drm, "no audio: %d\n", ret);
+	/* gives the DMA channel back if probe fails; after remove it is a no-op */
+	ret = devm_add_action_or_reset(&pdev->dev, dispext_audio_release, x);
+	if (ret)
+		return ret;
 	x->irq = platform_get_irq_optional(pdev, 0);
-	if (x->irq > 0 && request_irq(x->irq, dispext_irq, IRQF_SHARED, DRIVER_NAME, x))
+	/* devm: also freed when a later step of probe fails */
+	if (x->irq > 0 && devm_request_irq(&pdev->dev, x->irq, dispext_irq, IRQF_SHARED, DRIVER_NAME, x))
 		x->irq = 0;
 	if (x->irq <= 0)
 		drm_warn(drm, "no frame interrupt: flips are not synchronised\n");
 	drm_info(drm, "frame interrupt %d, audio %s, DART table levels %d\n", x->irq, x->audio_chan ? "yes" : "no",
 		 x->pgt_cfg.apple_dart_cfg.n_levels);
 	x->powered = dispext_domains_on(x);
-	dispext_the_one = x;
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
@@ -2172,8 +2210,7 @@ static void dispext_remove(struct platform_device *pdev)
 	dispext_slots_drop(x);
 	mutex_unlock(&x->lock);
 	dispext_audio_remove(x);
-	if (x->irq > 0)
-		free_irq(x->irq, x);
+	/* the frame interrupt is released by devm after this */
 	if (x->hpm)
 		i2c_put_adapter(x->hpm);
 }
