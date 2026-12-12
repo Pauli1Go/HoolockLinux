@@ -26,6 +26,13 @@ config APPLE_PMGR_MISC
 
 	  Say 'y' here if you have a Pro/Max/Ultra Apple SoC.
 
+config APPLE_AOP_T8020
+	tristate "Apple T8020 AOP loader"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_RTKIT && IOMMU_API
+	help
+	  Loads and boots the firmware of the always-on processor on the A12.
+
 config APPLE_RTKIT
 	tristate "Apple RTKit co-processor IPC protocol"
 	depends on APPLE_MAILBOX
