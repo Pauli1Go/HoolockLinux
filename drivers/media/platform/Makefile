@@ -8,6 +8,7 @@
 obj-y += allegro-dvt/
 obj-y += amd/
 obj-y += amlogic/
+obj-y += apple/
 obj-y += amphion/
 obj-y += arm/
 obj-y += aspeed/
