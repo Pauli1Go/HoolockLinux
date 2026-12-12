@@ -898,6 +898,13 @@ static void rn_ta(struct agx_device *agx, struct agx_rn_set *rs,
 	put32(agx, fin + 0x54, 0x18 | 0x40 << 24);
 	put64(agx, cmd + 0x474, fw_va(useq));
 	put32(agx, cmd + 0x47c, fin + 0x58 - useq);
+	/*
+	 * The render's 3D job, by event slot and stamp value (Asahi's
+	 * fragment_stamp_slot/value): a TA job that fills the heap marks that
+	 * job for a partial render (firmware 0xad5c, 0xae48).
+	 */
+	put32(agx, cmd + 0x480, EV_3D + n);
+	put32(agx, cmd + 0x484, rs->frag_stamp);
 }
 
 /* 3D command, 0x940: Start3D, wait, Finalize3D, end. */
@@ -1208,6 +1215,20 @@ void agx_fw_timeout(struct agx_device *agx)
 		"job timed out, GPU wedged; MMU fault %#llx: VA %#llx ctx %llu requester %llu %s type %llu\n",
 		st, (st >> 24) & ~0x3fULL, (st >> 16) & 0x3f, (st >> 8) & 0xff,
 		st & BIT(4) ? "read" : "write", (st >> 1) & 7);
+	/*
+	 * Interrupt status and the TA units' memory handshake: the firmware
+	 * pauses a unit that ran out of heap pages (0x14ce0), then resumes it
+	 * with new blocks (0x14ce8) or after a partial render (0x14cd8).
+	 */
+	{
+		static const u32 regs[] = {
+			0x10a08, 0x10a10, 0x14648, 0x146a8, 0x146b8, 0x14cd8, 0x14ce0,
+			0x14ce8, 0x19000, 0x19028,
+		};
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++)
+			dev_err(agx->dev, "rgx %#x = %#x\n", regs[i], readl(agx->rgx + regs[i]));
+	}
 	for (i = 0; i < AGX_RN_SETS; i++)
 		dev_err(agx->dev, "set %u: ta %#x of %#x, 3d %#x of %#x, in flight %d\n", i,
 			get32(agx, agx->rn.set[i].stamps), agx->rn.set[i].ta_stamp,
