@@ -346,6 +346,7 @@ struct brcmf_pciedev_info {
 	struct brcmf_pcie_shared_info shared;
 	wait_queue_head_t mbdata_resp_wait;
 	bool mbdata_completed;
+	bool fw_stopped;	/* reset for system sleep, see brcmf_pcie_pm_enter_D3() */
 	bool irq_allocated;
 	bool wowl_enabled;
 	u8 dma_idx_sz;
@@ -2682,6 +2683,22 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 		return 0;
 	}
 
+	/*
+	 * Apple's firmware for the BCM4378 never acknowledges a D3 inform
+	 * (sent through the mailbox it is ignored; sent as a control ring
+	 * message the firmware goes silent without an acknowledge). So the
+	 * chip is reset for the time of the sleep, which is also its lowest
+	 * power state the host can reach, and resume goes through the full
+	 * remove and probe below, loading the firmware again.
+	 */
+	if (devinfo->ci->chip == BRCM_CC_4378_CHIP_ID) {
+		brcmf_pcie_intr_disable(devinfo);
+		brcmf_pcie_reset_device(devinfo);
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		devinfo->fw_stopped = true;
+		return 0;
+	}
+
 	devinfo->mbdata_completed = false;
 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
 
@@ -2718,6 +2735,9 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_pcie_fwcon_timer(devinfo, true);
 		return 0;
 	}
+
+	if (devinfo->fw_stopped)
+		goto cleanup;
 
 	/* Check if device is still up and running, if so we are ready */
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
