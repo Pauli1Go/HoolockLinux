@@ -233,6 +233,13 @@ config VCNL3020
 	  To compile this driver as a module, choose M here: the
 	  module will be called vcnl3020.
 
+config VL62L0
+	tristate "ST VL62L0 proximity sensor"
+	depends on I2C
+	help
+	  Say yes here to build support for the time of flight proximity
+	  sensor behind the AOP on the iPhone XS.
+
 config VL53L0X_I2C
 	tristate "STMicroelectronics VL53L0X ToF ranger sensor (I2C)"
 	depends on I2C
