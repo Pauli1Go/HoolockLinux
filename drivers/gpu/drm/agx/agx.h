@@ -35,6 +35,7 @@
 #define AGX_VM_END		0x8000000000ULL
 #define AGX_PAGE		SZ_16K
 #define AGX_RN_SETS		2
+#define AGX_CP_SETS		2	/* compute jobs in the firmware at once */
 #define AGX_RN_CMDS		8
 
 struct agx_vm;
@@ -92,6 +93,8 @@ struct agx_device {
 		u32 seq;	/* next command slot */
 	} rn;
 	bool wedged;
+	/* a compute command that waits for the one in the firmware, and its record */
+	u32 cp_pend, cp_pend_fl;
 	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
 	struct mutex grow_lock;
 	struct mutex q_lock;	/* the queues' rings and run messages */
@@ -108,7 +111,13 @@ struct agx_device {
 		u32 stamp, value;
 		u64 seq;
 		u64 *ts_end;	/* end timestamp, written as the fence signals */
-	} fl[AGX_RN_SETS + 1];
+	} fl[AGX_RN_SETS + AGX_CP_SETS];
+	/*
+	 * The last compute and the last render job submitted: a job waits for
+	 * the last one of the other kind, so only jobs of one kind overlap.
+	 */
+	struct mutex dep_lock;
+	struct dma_fence *last[2];
 	u64 *ts_next;	/* ts_end of the job agx_run_job() is starting */
 
 	struct mutex ctx_lock;

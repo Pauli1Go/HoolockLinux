@@ -554,6 +554,7 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct drm_asahi_submit *args = data;
 	struct agx_file *af = file->driver_priv;
+	struct agx_device *agx = to_agx(drm);
 	struct drm_asahi_sync *syncs = NULL;
 	struct agx_job *jobs[MAX_COMMANDS] = {};
 	struct agx_out *outs = NULL;
@@ -642,13 +643,26 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_jobs;
 	}
 
-	/* Nothing fails from here on. */
+	/*
+	 * Nothing fails from here on. Each job waits for the last job of the
+	 * other kind: a render and a compute job never overlap in the firmware,
+	 * which runs their queues side by side.
+	 */
+	mutex_lock(&agx->dep_lock);
 	for (i = 0; i < n; i++) {
+		bool kind = jobs[i]->render;
+
+		if (agx->last[!kind] && !dma_fence_is_signaled(agx->last[!kind]) &&
+		    drm_sched_job_add_dependency(&jobs[i]->base, dma_fence_get(agx->last[!kind])))
+			dev_warn_once(drm->dev, "job without its order dependency\n");
 		drm_sched_job_arm(&jobs[i]->base);
+		dma_fence_put(agx->last[kind]);
+		agx->last[kind] = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		if (i == n - 1)
 			done = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		drm_sched_entity_push_job(&jobs[i]->base);
 	}
+	mutex_unlock(&agx->dep_lock);
 	mutex_unlock(&af->lock);
 
 	for (i = 0; i < args->out_sync_count; i++) {

@@ -86,6 +86,10 @@ module_param(ctr_fix, uint, 0644);
 static unsigned int stall_fix;
 module_param(stall_fix, uint, 0644);
 
+/* 2: two compute jobs in the firmware's queue at once, see agx_fw_credits() */
+static unsigned int cp_pipeline = 2;
+module_param(cp_pipeline, uint, 0444);
+
 static unsigned int pipeline = 1;
 module_param(pipeline, uint, 0644);
 
@@ -562,7 +566,7 @@ static const struct dma_fence_ops agx_fence_ops = {
 /* Scheduler credits of a job, of two. */
 unsigned int agx_fw_credits(bool render)
 {
-	return render && READ_ONCE(pipeline) >= 2 ? 1 : 2;
+	return (render ? READ_ONCE(pipeline) : READ_ONCE(cp_pipeline)) >= 2 ? 1 : 2;
 }
 
 /* The job in flight record i is in the firmware; stamp reaching value ends it. */
@@ -595,11 +599,16 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 	u32 cmd = agx->slot[n % NR_SLOTS].cmd, evc = agx->slot[n % NR_SLOTS].evc;
 	u32 useq = agx->slot[n % NR_SLOTS].useq;
 	u32 scratch = agx->slot[n % NR_SLOTS].scratch;
-	u32 fin = useq + 0x64 + 4;
+	u32 fin = useq + 0x64 + 4, k;
 
 	/* After a timeout the firmware may still own a job slot. */
 	if (agx->wedged)
 		return ERR_PTR(-EIO);
+	for (k = AGX_RN_SETS; k < AGX_RN_SETS + AGX_CP_SETS; k++)
+		if (!READ_ONCE(agx->fl[k].fence))
+			break;
+	if (WARN_ON(k == AGX_RN_SETS + AGX_CP_SETS))
+		return ERR_PTR(-EBUSY);
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
@@ -652,11 +661,28 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
-	agx_fly(agx, AGX_RN_SETS, fence, scratch + 0x10, DONE_STAMP);
-
 	agx->nr_cmds++;
-	agx_push(agx, &agx->cpq, cmd);
-	agx_kick(agx, &agx->cpq, CH_CP, EV);
+	/*
+	 * Two compute commands in its queue crash the firmware. The second
+	 * waits here and goes in from agx_pending() as the first one ends,
+	 * which saves the way through the scheduler.
+	 */
+	mutex_lock(&agx->q_lock);
+	/* record k is free, so a command that waited for its job can go */
+	if (agx->cp_pend) {
+		agx_push(agx, &agx->cpq, agx->cp_pend);
+		agx_kick(agx, &agx->cpq, CH_CP, EV);
+		agx->cp_pend = 0;
+	}
+	agx_fly(agx, k, fence, scratch + 0x10, DONE_STAMP);
+	if (READ_ONCE(agx->fl[k ^ 1].fence)) {
+		agx->cp_pend = cmd;
+		agx->cp_pend_fl = k;
+	} else {
+		agx_push(agx, &agx->cpq, cmd);
+		agx_kick(agx, &agx->cpq, CH_CP, EV);
+	}
+	mutex_unlock(&agx->q_lock);
 	return fence;
 }
 
@@ -1133,6 +1159,11 @@ static void agx_pending(struct agx_device *agx)
 {
 	u32 k, first = agx->fl[0].seq > agx->fl[1].seq;
 
+	if (agx->cp_pend && !READ_ONCE(agx->fl[agx->cp_pend_fl ^ 1].fence)) {
+		agx_push(agx, &agx->cpq, agx->cp_pend);
+		agx_kick(agx, &agx->cpq, CH_CP, EV);
+		agx->cp_pend = 0;
+	}
 	for (k = 0; k < AGX_RN_SETS; k++) {
 		u32 n = k ^ first;
 		struct agx_rn_set *rs = &agx->rn.set[n], *o = &agx->rn.set[n ^ 1];
@@ -1247,18 +1278,21 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
  */
 static bool agx_complete(struct agx_device *agx)
 {
-	struct dma_fence *done[AGX_RN_SETS + 1];
+	struct dma_fence *done[AGX_RN_SETS + AGX_CP_SETS];
 	unsigned long flags;
-	u32 i, k, n = 0, first = 0;
+	u32 i, k, n = 0, first = 0, cfirst = 0;
 
 	spin_lock_irqsave(&agx->fence_lock, flags);
 	if (agx->fl[0].fence && agx->fl[1].fence && agx->fl[0].seq > agx->fl[1].seq)
 		first = 1;
-	for (k = 0; k <= AGX_RN_SETS; k++) {
+	if (agx->fl[AGX_RN_SETS].fence && agx->fl[AGX_RN_SETS + 1].fence &&
+	    agx->fl[AGX_RN_SETS].seq > agx->fl[AGX_RN_SETS + 1].seq)
+		cfirst = 1;
+	for (k = 0; k < AGX_RN_SETS + AGX_CP_SETS; k++) {
 		struct agx_flight *f;
 		u32 v;
 
-		i = k < AGX_RN_SETS ? k ^ first : k;
+		i = k < AGX_RN_SETS ? k ^ first : AGX_RN_SETS + ((k - AGX_RN_SETS) ^ cfirst);
 		f = &agx->fl[i];
 		if (!f->fence)
 			continue;
@@ -1395,7 +1429,7 @@ void agx_fw_timeout(struct agx_device *agx)
 			!!agx->fl[i].fence);
 	agx_dump_trace(agx);
 	agx->wedged = true;
-	for (i = 0; i <= AGX_RN_SETS; i++) {
+	for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++) {
 		spin_lock_irq(&agx->fence_lock);
 		fence = agx->fl[i].fence;
 		agx->fl[i].fence = NULL;
@@ -1532,6 +1566,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	agx->buf = buf;
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->grow_lock);
+	mutex_init(&agx->dep_lock);
 	agx_build(agx, init, table, table_pa);
 	ret = agx_vm_map_chunk(agx);
 	if (ret)
