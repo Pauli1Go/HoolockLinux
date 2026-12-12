@@ -27,8 +27,11 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/macsmc.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/slab.h>
@@ -139,6 +142,13 @@ struct apple_mt {
 	struct spi_device *spi;
 	struct i2c_adapter *pmu;
 	u16 pmu_addr;
+	/*
+	 * A12Z iPad Pro (J417): the touch rails are SMC keys instead of an
+	 * Acorn display PMU on i2c. The ADT has function-power_ldo =
+	 * pKW4('rLDd') and function-power_ana = pKW4('rLDi') on smc-pmu.
+	 */
+	struct apple_smc *smc;
+	smc_key key_ldo, key_ana;
 	const char *fw_name;
 	struct work_struct resume_work;
 	bool running;		/* powered, booted, interrupt on */
@@ -151,6 +161,15 @@ struct apple_mt {
 	u8 *hrx;
 	struct input_dev *input;
 	struct touchscreen_properties props;
+	/* Z2 runtime (J417: "Protocol: Z2" in the firmware's Config) */
+	bool z2;
+	bool z2_ready;
+	int z2_parity;
+	unsigned int z2_bad;
+	s16 sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y;
+	bool surface_valid;
+	u8 *ztx;
+	u8 *zrx;
 };
 
 static int acorn_read(struct apple_mt *mt, u8 reg)
@@ -172,10 +191,45 @@ static int acorn_write(struct apple_mt *mt, u8 reg, u8 val)
 			      I2C_SMBUS_BYTE_DATA, &data);
 }
 
+/* Write 0 or 1 to an SMC rail key, in the size the SMC reports for it. */
+static int smc_rail(struct apple_mt *mt, smc_key key, bool on)
+{
+	struct apple_smc_key_info info;
+	u8 buf[8] = { on };
+	int ret;
+
+	ret = apple_smc_get_key_info(mt->smc, key, &info);
+	if (ret)
+		return ret;
+	if (!info.size || info.size > sizeof(buf))
+		return -EINVAL;
+
+	return apple_smc_write(mt->smc, key, buf, info.size);
+}
+
+static void smc_rail_show(struct apple_mt *mt, smc_key key)
+{
+	struct apple_smc_key_info info;
+	u8 buf[8] = {};
+	int ret;
+
+	ret = apple_smc_get_key_info(mt->smc, key, &info);
+	if (!ret && info.size && info.size <= sizeof(buf))
+		ret = apple_smc_read(mt->smc, key, buf, info.size);
+	if (ret)
+		dev_dbg(mt->dev, "SMC key %p4ch: %d\n", &key, ret);
+	else
+		dev_dbg(mt->dev, "SMC key %p4ch: type %p4ch size %u flags %#x value %*ph\n",
+			 &key, &info.type_code, info.size, info.flags, info.size, buf);
+}
+
 /* AppleAcornDisplayPMU's start, for the registers this ADT sets. */
 static int acorn_start(struct apple_mt *mt)
 {
 	int ret;
+
+	if (mt->smc)
+		return 0;
 
 	ret = acorn_write(mt, ACORN_STATUS, ACORN_STATUS_CLEAR);
 	if (ret)
@@ -226,6 +280,19 @@ static int apple_mt_power_on(struct apple_mt *mt)
 {
 	int ldo, ret;
 
+	if (mt->smc) {
+		ret = smc_rail(mt, mt->key_ldo, true);
+		if (ret)
+			dev_warn(mt->dev, "SMC %p4ch on: %d\n", &mt->key_ldo, ret);
+		ret = smc_rail(mt, mt->key_ana, true);
+		if (ret)
+			dev_warn(mt->dev, "SMC %p4ch on: %d\n", &mt->key_ana, ret);
+		smc_rail_show(mt, mt->key_ldo);
+		smc_rail_show(mt, mt->key_ana);
+		msleep(10);
+		return touch_clk_on(mt);
+	}
+
 	ldo = acorn_read(mt, ACORN_LDO);
 	if (ldo < 0)
 		return ldo;
@@ -250,6 +317,12 @@ static void apple_mt_power_off(struct apple_mt *mt)
 
 	gpiod_set_value_cansleep(mt->reset, 1);
 	touch_clk_off(mt);
+
+	if (mt->smc) {
+		smc_rail(mt, mt->key_ana, false);
+		smc_rail(mt, mt->key_ldo, false);
+		return;
+	}
 
 	ldo = acorn_read(mt, ACORN_LDO);
 	if (ldo < 0)
@@ -590,8 +663,17 @@ static int hidspi_xfer(struct apple_mt *mt)
 			return ret;
 	}
 
-	if (!crc_ok)
+	if (!crc_ok) {
+		static int dumps = 4;
+
 		dev_warn_ratelimited(mt->dev, "bad packet crc\n");
+		/* RUN486: the J417 firmware's packet layout is unknown yet */
+		if (dumps > 0) {
+			dumps--;
+			print_hex_dump_debug("mt-pkt: ", DUMP_PREFIX_OFFSET,
+				       32, 1, mt->hrx, HIDSPI_XFER, false);
+		}
+	}
 	usleep_range(250, 300);
 
 	return real ? pkt[0] : 0;
@@ -664,16 +746,497 @@ static void apple_mt_packet(struct apple_mt *mt)
 	apple_mt_touches(mt, msg + 8, plen);
 }
 
+static int z2_read_packet(struct apple_mt *mt, bool *valid);
+
 /* The line stays low while the device has data, so this runs until it is out. */
 static irqreturn_t apple_mt_irq(int irq, void *data)
 {
 	struct apple_mt *mt = data;
+
+	if (mt->z2) {
+		bool valid;
+		int ret = z2_read_packet(mt, &valid);
+
+		if (ret)
+			dev_warn_ratelimited(mt->dev, "z2 read: %d\n", ret);
+		return IRQ_HANDLED;
+	}
 
 	hidspi_tx_none(mt);
 	if (hidspi_xfer(mt) > 0)
 		apple_mt_packet(mt);
 
 	return IRQ_HANDLED;
+}
+
+
+/*
+ * Z2 runtime, ported from the iPad 7 (J172) apple_z2 driver: the J417
+ * firmware says "Protocol: Z2", SPI mode 3, CS delay 10 us, inter packet
+ * delay 125 us. Commands are 16 bytes with a byte-sum LE16 at the end.
+ */
+#define Z2_CMD_SIZE		16
+#define Z2_RX_SIZE		4000
+#define Z2_CMD_READ_INT		0xeb
+#define Z2_REPLY_INT		0xe1
+#define Z2_CMD_DEVICE_INFO	0xe2
+#define Z2_CMD_REPORT_INFO	0xe3
+#define Z2_CMD_WRITE_SHORT	0xe4
+#define Z2_CMD_READ_SHORT	0xe6
+#define Z2_CMD_READ_LONG	0xe7
+#define Z2_CMD_LAST		0xe1
+#define Z2_CMD_WAKE		0xee
+#define Z2_FRAME_INPUT		0x90
+#define Z2_IFACE_GRAPE		BIT(1)
+#define Z2_REPORT_TOUCH		0x76
+#define Z2_REPORT_SURFACE	0xd9
+#define Z2_SURFACE_SIZE		16
+#define Z2_HDR_SIZE		32
+#define Z2_CONTACT_SIZE		48
+#define Z2_MAX_CONTACTS		32
+#define Z2_FLOAT_FORMAT		BIT(1)
+#define Z2_IPD_US		125
+
+static void z2_sum(u8 *cmd, unsigned int len)
+{
+	u16 sum = 0;
+	int i;
+
+	for (i = 0; i < len - 2; i++)
+		sum += cmd[i];
+	put_unaligned_le16(sum, cmd + len - 2);
+}
+
+static bool z2_sum_ok(const u8 *cmd, unsigned int len)
+{
+	u16 sum = 0;
+	int i;
+
+	for (i = 0; i < len - 2; i++)
+		sum += cmd[i];
+	return get_unaligned_le16(cmd + len - 2) == sum;
+}
+
+static void z2_ipd(void)
+{
+	usleep_range(Z2_IPD_US, Z2_IPD_US + 100);
+}
+
+static int z2_spi_setup(struct apple_mt *mt, u32 mode)
+{
+	struct spi_device *spi = mt->spi;
+
+	spi->mode = mode;
+	spi->cs_setup.value = 10;
+	spi->cs_setup.unit = SPI_DELAY_UNIT_USECS;
+	spi->cs_hold.value = 10;
+	spi->cs_hold.unit = SPI_DELAY_UNIT_USECS;
+	spi->cs_inactive.value = 10;
+	spi->cs_inactive.unit = SPI_DELAY_UNIT_USECS;
+	return spi_setup(spi);
+}
+
+static int z2_xfer(struct apple_mt *mt, const char *tag, bool post)
+{
+	struct spi_transfer x = {
+		.tx_buf = mt->ztx, .rx_buf = mt->zrx, .len = Z2_CMD_SIZE,
+	};
+	int ret;
+
+	z2_sum(mt->ztx, Z2_CMD_SIZE);
+	ret = spi_sync_transfer(mt->spi, &x, 1);
+	if (ret) {
+		dev_err(mt->dev, "z2 %s: %d\n", tag, ret);
+		return ret;
+	}
+	if (post)
+		z2_ipd();
+	dev_dbg(mt->dev, "z2 %s tx=%*ph rx=%*ph\n", tag,
+		 Z2_CMD_SIZE, mt->ztx, Z2_CMD_SIZE, mt->zrx);
+	return 0;
+}
+
+static int z2_cmd(struct apple_mt *mt, u8 cmd, u8 arg, const char *tag, bool post)
+{
+	memset(mt->ztx, 0, Z2_CMD_SIZE);
+	memset(mt->zrx, 0, Z2_CMD_SIZE);
+	mt->ztx[0] = cmd;
+	mt->ztx[1] = arg;
+	return z2_xfer(mt, tag, post);
+}
+
+static int z2_device_info(struct apple_mt *mt)
+{
+	int ret;
+
+	ret = z2_cmd(mt, Z2_CMD_WAKE, 0, "wake", false);
+	if (ret)
+		return ret;
+	usleep_range(2000, 2100);
+	ret = z2_cmd(mt, Z2_CMD_DEVICE_INFO, 0, "devinfo", false);
+	if (ret)
+		return ret;
+	z2_ipd();
+	ret = z2_cmd(mt, Z2_CMD_LAST, 0, "devinfo-last", false);
+	if (ret)
+		return ret;
+	if (mt->zrx[0] != Z2_CMD_DEVICE_INFO || !z2_sum_ok(mt->zrx, Z2_CMD_SIZE))
+		return -EPROTO;
+	dev_info(mt->dev, "z2 device info: platform %u interface %u max packet %u\n",
+		 mt->zrx[1], mt->zrx[2], get_unaligned_le16(mt->zrx + 3));
+	return 0;
+}
+
+static int z2_report_info(struct apple_mt *mt, u8 report, u8 *status, u16 *len)
+{
+	int i, ret;
+
+	/* The answer comes one transfer late, sometimes two: ask until it is there. */
+	for (i = 0; i < 6; i++) {
+		ret = z2_cmd(mt, Z2_CMD_REPORT_INFO, report, "report-info", true);
+		if (ret)
+			return ret;
+		if (i && mt->zrx[0] == Z2_CMD_REPORT_INFO && mt->zrx[1] == report &&
+		    z2_sum_ok(mt->zrx, Z2_CMD_SIZE))
+			break;
+	}
+	if (i == 6)
+		return -EPROTO;
+	*status = mt->zrx[2];
+	*len = get_unaligned_le16(mt->zrx + 3);
+	dev_dbg(mt->dev, "z2 report %02x: status %u len %u\n", report, *status, *len);
+	return 0;
+}
+
+static int z2_read_report(struct apple_mt *mt, u8 report, u16 len)
+{
+	struct spi_transfer x = { };
+	int ret;
+
+	if (!len || len > Z2_RX_SIZE - 5)
+		return -EMSGSIZE;
+	memset(mt->ztx, 0, Z2_CMD_SIZE);
+	memset(mt->zrx, 0, Z2_CMD_SIZE);
+	mt->ztx[0] = len <= 11 ? Z2_CMD_READ_SHORT : Z2_CMD_READ_LONG;
+	mt->ztx[1] = report;
+	put_unaligned_le16(len, mt->ztx + 3);
+	ret = z2_xfer(mt, "read-report", true);
+	if (ret)
+		return ret;
+	if (len <= 11)
+		return z2_cmd(mt, Z2_CMD_LAST, 0, "read-report-last", true);
+
+	memset(mt->zrx, 0xa5, len + 5);
+	x.tx_buf = mt->zrx;
+	x.rx_buf = mt->zrx;
+	x.len = len + 5;
+	ret = spi_sync_transfer(mt->spi, &x, 1);
+	if (ret)
+		return ret;
+	z2_ipd();
+	print_hex_dump_debug("z2-rep: ", DUMP_PREFIX_OFFSET, 32, 1,
+		       mt->zrx, min_t(int, len + 5, 160), false);
+	return 0;
+}
+
+static int z2_write_report(struct apple_mt *mt, u8 report, const u8 *data, u8 len)
+{
+	int ret;
+
+	if (len > 11)
+		return -EINVAL;
+	memset(mt->ztx, 0, Z2_CMD_SIZE);
+	memset(mt->zrx, 0, Z2_CMD_SIZE);
+	mt->ztx[0] = Z2_CMD_WRITE_SHORT;
+	mt->ztx[1] = report;
+	mt->ztx[2] = len;
+	memcpy(mt->ztx + 3, data, len);
+	ret = z2_xfer(mt, "write-report", true);
+	if (ret)
+		return ret;
+	return z2_cmd(mt, Z2_CMD_LAST, 0, "write-report-last", true);
+}
+
+static int z2_surface(struct apple_mt *mt)
+{
+	const u8 *d = mt->zrx + 3;
+	u16 len;
+	u8 st;
+	int ret;
+
+	ret = z2_report_info(mt, Z2_REPORT_SURFACE, &st, &len);
+	if (ret)
+		return ret;
+	if (st || len != Z2_SURFACE_SIZE)
+		return -EPROTO;
+	ret = z2_read_report(mt, Z2_REPORT_SURFACE, len);
+	if (ret)
+		return ret;
+	if (mt->zrx[0] != Z2_CMD_READ_LONG || mt->zrx[1] != Z2_REPORT_SURFACE ||
+	    mt->zrx[2] || !z2_sum_ok(mt->zrx, len + 5))
+		return -EPROTO;
+	mt->sensor_min_x = (s16)get_unaligned_le16(d + 8);
+	mt->sensor_min_y = (s16)get_unaligned_le16(d + 10);
+	mt->sensor_max_x = (s16)get_unaligned_le16(d + 12);
+	mt->sensor_max_y = (s16)get_unaligned_le16(d + 14);
+	if (mt->sensor_max_x <= mt->sensor_min_x ||
+	    mt->sensor_max_y <= mt->sensor_min_y)
+		return -EPROTO;
+	mt->surface_valid = true;
+	dev_info(mt->dev, "z2 surface %ux%u, x %d..%d, y %d..%d\n",
+		 get_unaligned_le32(d), get_unaligned_le32(d + 4),
+		 mt->sensor_min_x, mt->sensor_max_x,
+		 mt->sensor_min_y, mt->sensor_max_y);
+	return 0;
+}
+
+static bool z2_float(const u8 *raw, s64 *value)
+{
+	u32 bits = get_unaligned_le32(raw);
+	u32 e = (bits >> 23) & 0xff;
+	u64 sig, mag;
+	int shift;
+
+	if (e == 0xff)
+		return false;
+	if (!e) {
+		*value = 0;
+		return true;
+	}
+	sig = BIT_ULL(23) | (bits & GENMASK(22, 0));
+	shift = e - 127 - 23;
+	if (shift >= 0) {
+		if (shift > 7)
+			return false;
+		mag = sig << shift;
+	} else if (-shift >= 64) {
+		mag = 0;
+	} else {
+		mag = DIV_ROUND_CLOSEST_ULL(sig, BIT_ULL(-shift));
+	}
+	if (mag > S32_MAX)
+		return false;
+	*value = bits & BIT(31) ? -(s64)mag : mag;
+	return true;
+}
+
+/* Contacts are in micrometres, the descriptor in 0.01 mm. */
+static bool z2_scale(const u8 *raw, s16 max, s16 min, unsigned int pixels,
+		     unsigned int *pos)
+{
+	s64 c, num, den;
+
+	if (max <= min || !z2_float(raw, &c))
+		return false;
+	num = c - 10LL * min;
+	den = 10LL * (max - min);
+	if (num <= 0)
+		*pos = 0;
+	else if (num >= den)
+		*pos = pixels;
+	else
+		*pos = DIV_ROUND_CLOSEST_ULL((u64)num * pixels, den);
+	return true;
+}
+
+static void z2_touches(struct apple_mt *mt, const u8 *msg, size_t len)
+{
+	unsigned int off, bytes, n, i, x, y;
+	const u8 *c;
+	int slot;
+	static int dumps = 3;
+
+	if (len < Z2_HDR_SIZE || msg[0] != Z2_REPORT_TOUCH)
+		return;
+	off = msg[2] + msg[14];
+	bytes = get_unaligned_le16(msg + 16);
+	n = msg[22];
+	if (dumps > 0 && n) {
+		dumps--;
+		print_hex_dump_debug("z2-touch: ", DUMP_PREFIX_OFFSET, 32, 1,
+			       msg, min_t(size_t, len, 128), false);
+	}
+	if (msg[2] < Z2_HDR_SIZE ||
+	    !(get_unaligned_le16(msg + 12) & Z2_FLOAT_FORMAT) ||
+	    n > Z2_MAX_CONTACTS || bytes != n * Z2_CONTACT_SIZE ||
+	    off > len || bytes > len - off) {
+		dev_warn_ratelimited(mt->dev,
+				     "z2 bad touch layout len %zu hdr %u n %u bytes %u\n",
+				     len, msg[2], n, bytes);
+		return;
+	}
+	if (n && !mt->surface_valid)
+		return;
+
+	c = msg + off;
+	for (i = 0; i < n; i++, c += Z2_CONTACT_SIZE) {
+		slot = input_mt_get_slot_by_key(mt->input, c[0]);
+		if (slot < 0)
+			continue;
+		input_mt_slot(mt->input, slot);
+		if (!input_mt_report_slot_state(mt->input, MT_TOOL_FINGER,
+						c[1] == MT_TOUCH_STARTED ||
+						c[1] == MT_TOUCH_MOVED))
+			continue;
+		/*
+		 * J417 (RUN486 corner test): the sensor's x runs along the
+		 * panel's short side, the framebuffer is 2388x1668 landscape.
+		 * Screen X = max_x - sensor y, screen Y = max_y - sensor x.
+		 */
+		if (!z2_scale(c + 4, mt->sensor_max_x, mt->sensor_min_x,
+			      mt->props.max_y, &y) ||
+		    !z2_scale(c + 8, mt->sensor_max_y, mt->sensor_min_y,
+			      mt->props.max_x, &x))
+			continue;
+		input_report_abs(mt->input, ABS_MT_POSITION_X, mt->props.max_x - x);
+		input_report_abs(mt->input, ABS_MT_POSITION_Y, mt->props.max_y - y);
+	}
+	input_mt_sync_frame(mt->input);
+	input_sync(mt->input);
+}
+
+static bool z2_packet_ok(const u8 *b, size_t blen, u8 counter)
+{
+	u16 plen, sum;
+	int i;
+
+	if (blen < 7)
+		return false;
+	plen = get_unaligned_le16(b + 2);
+	if (((b[0] + b[1] + b[2] + b[3] + b[4]) & 0xff) ||
+	    (b[0] & 0xfe) != 0xea || b[1] != counter ||
+	    plen < 2 || plen + 5 > blen)
+		return false;
+	sum = get_unaligned_le16(b + 5 + plen - 2);
+	for (i = 0; i < plen - 2; i++)
+		sum -= b[5 + i];
+	return !sum;
+}
+
+static int z2_read_packet(struct apple_mt *mt, bool *valid)
+{
+	struct spi_transfer x = { };
+	const u8 *p;
+	size_t len;
+	u16 plen, rlen;
+	u8 counter;
+	int ret;
+
+	*valid = false;
+	memset(mt->ztx, 0, Z2_CMD_SIZE);
+	memset(mt->zrx, 0, Z2_CMD_SIZE);
+	mt->ztx[0] = Z2_CMD_READ_INT;
+	counter = mt->z2_parity + 1;
+	mt->ztx[1] = counter;
+	z2_sum(mt->ztx, Z2_CMD_SIZE);
+	x.tx_buf = mt->ztx;
+	x.rx_buf = mt->zrx;
+	x.len = Z2_CMD_SIZE;
+	ret = spi_sync_transfer(mt->spi, &x, 1);
+	if (ret)
+		return ret;
+	z2_ipd();
+	if (mt->zrx[0] != Z2_REPLY_INT)
+		return 0;
+
+	len = (get_unaligned_le16(mt->zrx + 1) + 8) & ~3;
+	if (len > Z2_RX_SIZE)
+		return -EMSGSIZE;
+	memset(mt->zrx, 0xa5, len);
+	x.tx_buf = mt->zrx;
+	x.rx_buf = mt->zrx;
+	x.len = len;
+	ret = spi_sync_transfer(mt->spi, &x, 1);
+	if (ret)
+		return ret;
+
+	if (!z2_packet_ok(mt->zrx, len, counter)) {
+		if (mt->z2_bad++ < 6)
+			print_hex_dump_debug("z2-bad: ", DUMP_PREFIX_OFFSET,
+				       32, 1, mt->zrx, min_t(size_t, len, 96), false);
+		return 0;
+	}
+	*valid = true;
+	mt->z2_parity = !mt->z2_parity;
+
+	plen = get_unaligned_le16(mt->zrx + 2) - 2;
+	p = mt->zrx + 5;
+	if (!mt->input || plen < 4 || p[0] != Z2_FRAME_INPUT)
+		return 0;
+	rlen = get_unaligned_le16(p + 2);
+	if (rlen != plen - 4 || !(p[1] & Z2_IFACE_GRAPE) || !rlen)
+		return 0;
+	z2_touches(mt, p + 4, rlen);
+	return 0;
+}
+
+/* The J172 sequence after the firmware is up: info, first frame, reports. */
+static int z2_init(struct apple_mt *mt)
+{
+	static const u8 rep9d[] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+	static const u8 repbf[] = { 0x9d, 0x81, 0x09, 0x00 };
+	bool valid = false;
+	u16 len;
+	u8 st;
+	int i, ret = -EPROTO;
+
+	mt->z2_parity = 0;
+	mt->z2_bad = 0;
+	mt->surface_valid = false;
+
+	/*
+	 * The firmware's SPI config says CPOL=1/CPHA=1, but in mode 3 the chip
+	 * never answered device info (RUN486); mode 0 works at once.
+	 */
+	ret = z2_spi_setup(mt, SPI_MODE_0);
+	if (ret)
+		return ret;
+	for (i = 0; i < 10; i++) {
+		ret = z2_device_info(mt);
+		if (!ret)
+			break;
+		msleep(20);
+	}
+	if (ret)
+		dev_warn(mt->dev, "z2 device info failed: %d, going on\n", ret);
+
+	for (i = 0; i < 10 && !valid; i++) {
+		ret = z2_read_packet(mt, &valid);
+		if (ret)
+			return ret;
+		if (!valid)
+			msleep(10);
+	}
+	dev_dbg(mt->dev, "z2 first frame %s\n", valid ? "ok" : "missing");
+
+	ret = z2_surface(mt);
+	if (ret)
+		dev_warn(mt->dev, "z2 surface descriptor failed: %d\n", ret);
+
+	if (!z2_report_info(mt, 0xdb, &st, &len) && !st && len)
+		z2_read_report(mt, 0xdb, len);
+	if (!z2_report_info(mt, 0x73, &st, &len) && !st && len)
+		z2_read_report(mt, 0x73, len);
+
+	msleep(2260);
+
+	ret = z2_cmd(mt, Z2_CMD_WAKE, 0, "wake2", true);
+	if (ret)
+		return ret;
+	usleep_range(2200, 2300);
+	if (!z2_report_info(mt, 0x9d, &st, &len) && !st && len == sizeof(rep9d)) {
+		z2_write_report(mt, 0x9d, rep9d, sizeof(rep9d));
+		usleep_range(50500, 50700);
+		z2_write_report(mt, 0x9d, rep9d, sizeof(rep9d));
+	}
+	if (!z2_report_info(mt, 0xbf, &st, &len) && !st && len == sizeof(repbf))
+		z2_write_report(mt, 0xbf, repbf, sizeof(repbf));
+	if (!z2_report_info(mt, 0xaf, &st, &len))
+		dev_dbg(mt->dev, "z2 report enable state %u (2 = on)\n", st);
+
+	mt->z2_ready = true;
+	dev_info(mt->dev, "z2 runtime up\n");
+	return 0;
 }
 
 static int apple_mt_input(struct apple_mt *mt)
@@ -722,6 +1285,11 @@ static int apple_mt_start_once(struct apple_mt *mt, const struct firmware *fw)
 	msleep(20);
 
 	ret = apple_mt_boot(mt, fw);
+	if (!ret && mt->z2) {
+		ret = z2_init(mt);
+		if (ret)
+			dev_err(mt->dev, "z2 init failed: %d\n", ret);
+	}
 	if (ret)
 		apple_mt_power_off(mt);
 
@@ -833,6 +1401,7 @@ static int apple_mt_probe(struct spi_device *spi)
 	struct device *dev = &spi->dev;
 	struct device_node *np;
 	struct apple_mt *mt;
+	u64 clk_reg;
 	u32 addr;
 	int ret;
 
@@ -850,6 +1419,13 @@ static int apple_mt_probe(struct spi_device *spi)
 	mt->hrx = devm_kzalloc(dev, HIDSPI_XFER + HIDSPI_PAD + 4, GFP_KERNEL);
 	if (!mt->tx || !mt->rx || !mt->htx || !mt->hrx)
 		return -ENOMEM;
+	mt->z2 = of_property_read_bool(dev->of_node, "apple,z2");
+	if (mt->z2) {
+		mt->ztx = devm_kzalloc(dev, Z2_CMD_SIZE, GFP_KERNEL);
+		mt->zrx = devm_kzalloc(dev, Z2_RX_SIZE, GFP_KERNEL);
+		if (!mt->ztx || !mt->zrx)
+			return -ENOMEM;
+	}
 
 	spi->mode = SPI_MODE_0;
 	spi->bits_per_word = 8;
@@ -869,21 +1445,47 @@ static int apple_mt_probe(struct spi_device *spi)
 	 * Non-posted, like everything else on this SoC: a posted write to
 	 * PMGR is dropped without an error.
 	 */
-	mt->clk = ioremap_np(TOUCH_CLK, 4);
+	if (of_property_read_u64(dev->of_node, "apple,touch-clk-reg", &clk_reg))
+		clk_reg = TOUCH_CLK;
+	mt->clk = ioremap_np(clk_reg, 4);
 	if (!mt->clk)
 		return -ENOMEM;
 	ret = devm_add_action_or_reset(dev, apple_mt_unmap, mt->clk);
 	if (ret)
 		return ret;
 
+	ret = device_property_read_string(dev, "firmware-name", &mt->fw_name);
+	if (ret)
+		return ret;
+
+	np = of_parse_phandle(dev->of_node, "apple,smc", 0);
+	if (np) {
+		struct platform_device *pdev = of_find_device_by_node(np);
+		const char *ldo, *ana;
+
+		of_node_put(np);
+		if (!pdev)
+			return -EPROBE_DEFER;
+		mt->smc = platform_get_drvdata(pdev);
+		put_device(&pdev->dev);
+		if (!mt->smc)
+			return -EPROBE_DEFER;
+		if (of_property_read_string(dev->of_node, "apple,smc-ldo-key", &ldo) ||
+		    of_property_read_string(dev->of_node, "apple,smc-ana-key", &ana) ||
+		    strlen(ldo) != 4 || strlen(ana) != 4)
+			return dev_err_probe(dev, -EINVAL, "need 4 character SMC rail keys\n");
+		mt->key_ldo = get_unaligned_be32(ldo);
+		mt->key_ana = get_unaligned_be32(ana);
+		smc_rail_show(mt, mt->key_ldo);
+		smc_rail_show(mt, mt->key_ana);
+		dev_dbg(mt->dev, "touch clock %#llx = %#x\n", clk_reg, readl(mt->clk));
+		goto start;
+	}
+
 	ret = of_property_read_u32(dev->of_node, "apple,pmu-addr", &addr);
 	if (ret)
 		return ret;
 	mt->pmu_addr = addr;
-
-	ret = device_property_read_string(dev, "firmware-name", &mt->fw_name);
-	if (ret)
-		return ret;
 
 	np = of_parse_phandle(dev->of_node, "apple,pmu-bus", 0);
 	if (!np)
@@ -896,6 +1498,7 @@ static int apple_mt_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
+start:
 	ret = acorn_start(mt);
 	if (!ret)
 		ret = apple_mt_start(mt);
