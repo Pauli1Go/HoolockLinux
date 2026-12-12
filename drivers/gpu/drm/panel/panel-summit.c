@@ -58,7 +58,29 @@ static int summit_get_modes(struct drm_panel *panel,
 	return drm_connector_helper_get_modes_fixed(connector, &summit_mode);
 }
 
+static int summit_enable(struct drm_panel *panel)
+{
+	struct summit_data *s_data = container_of(panel, struct summit_data, panel);
+	int ret;
+
+	/* The panel keeps the bootloader's level until told ours */
+	ret = summit_set_brightness(&s_data->dsi->dev);
+	if (ret)
+		return ret;
+	return mipi_dsi_dcs_set_display_on(s_data->dsi);
+}
+
+/* Brightness 0 only dims the phone's OLED, so blanking needs display off. */
+static int summit_disable(struct drm_panel *panel)
+{
+	struct summit_data *s_data = container_of(panel, struct summit_data, panel);
+
+	return mipi_dsi_dcs_set_display_off(s_data->dsi);
+}
+
 static const struct drm_panel_funcs summit_panel_funcs = {
+	.enable = summit_enable,
+	.disable = summit_disable,
 	.get_modes = summit_get_modes,
 };
 
@@ -82,6 +104,7 @@ static int summit_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 	props.type = BACKLIGHT_RAW;
+	props.brightness = props.max_brightness / 2;
 
 	s_data->bl = devm_backlight_device_register(dev, dev_name(dev),
 						    dev, s_data, &summit_bl_ops, &props);
