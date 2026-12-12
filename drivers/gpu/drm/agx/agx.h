@@ -9,6 +9,8 @@
 #ifndef __AGX_H__
 #define __AGX_H__
 
+#include <linux/hrtimer.h>
+#include <linux/workqueue.h>
 #include <drm/drm_device.h>
 #include <drm/gpu_scheduler.h>
 #include <linux/dmapool.h>
@@ -88,6 +90,9 @@ struct agx_device {
 			u32 stamps, ta_stamp, frag_stamp;
 			/* not queued yet, see agx_pending() */
 			bool pend_ta, pend_frag, pend_init;
+			u32 ctx;	/* context of the render in this set */
+			bool ta_seen;	/* its TA job was seen done, at ta_done */
+			ktime_t ta_done;
 			struct agx_rn_cmd *pend_rc;
 		} set[AGX_RN_SETS];
 		u32 seq;	/* next command slot */
@@ -97,6 +102,8 @@ struct agx_device {
 	u32 fwst, fault_info, faults;
 	unsigned long recovered;
 	struct mutex rec_lock;
+	struct hrtimer gap_timer;	/* see pipe_gap_us */
+	struct work_struct gap_work;
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
@@ -139,6 +146,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r);
 void agx_fw_timeout(struct agx_device *agx);
 unsigned int agx_fw_credits(bool render);
+void agx_gap_init(struct agx_device *agx);
+void agx_fw_flush_tlb_level(struct agx_device *agx, u32 ctx, int level);
+extern unsigned int agx_bind_flush;
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 

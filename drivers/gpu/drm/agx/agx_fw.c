@@ -129,6 +129,27 @@ module_param(cached, uint, 0444);
  * The run message's last word, Asahi's is_new: 1 sets it on every kick, as
  * this driver always did, 0 only on a queue's first.
  */
+/*
+ * RUN523: with two renders of one context in the firmware at once, Chrome's
+ * video frames showed smeared texture coordinates every few frames (YouTube,
+ * ~1 frame a second; none with agx.pipeline=1 or ASAHI_MESA_DEBUG=sync). 1 keeps
+ * a render's TA job back until the older render of the same context is done;
+ * renders of different contexts still overlap.
+ */
+unsigned int agx_bind_flush = 1;
+module_param_named(bind_flush, agx_bind_flush, uint, 0644);
+
+/*
+ * RUN523: microseconds a render's TA job stays back after the TA job of the
+ * older render of the same context was seen done, which is when the firmware
+ * starts that render's 3D job. 0: both go at once.
+ */
+static unsigned int pipe_gap_us;
+module_param(pipe_gap_us, uint, 0644);
+
+static unsigned int pipe_same;
+module_param(pipe_same, uint, 0644);
+
 static unsigned int kick_new = 1;
 module_param(kick_new, uint, 0644);
 
@@ -1247,6 +1268,23 @@ static void rn_frag(struct agx_device *agx, struct agx_rn_set *rs,
 }
 
 /*
+ * Must a render's TA job wait for the older render of its own context?
+ * pipe_same 1: always. 2: only while a TLB flush is pending for the context
+ * (agx_fw_flush_tlb(): the driver's generation is ahead of the firmware's).
+ * The firmware flushes as it starts the context's next job, and a job of the
+ * same context that is running then reads through a context that is being
+ * reloaded.
+ */
+static bool agx_same_ctx_waits(struct agx_device *agx, u32 ctx)
+{
+	u32 m = READ_ONCE(pipe_same);
+
+	if (m == 2)
+		return get32(agx, agx->gen + ctx * 4) != get32(agx, agx->gen_fw + ctx * 4);
+	return m;
+}
+
+/*
  * Push what the renders in flight still have to queue, the older render
  * first. Two renders are never in the same stage: the sets' TA jobs would
  * run at once on the two TA units, where a real page's job never ended, and
@@ -1270,10 +1308,27 @@ static void agx_pending(struct agx_device *agx)
 		struct agx_rn_set *rs = &agx->rn.set[n], *o = &agx->rn.set[n ^ 1];
 		bool older = READ_ONCE(agx->fl[n ^ 1].fence) && agx->fl[n ^ 1].seq < agx->fl[n].seq;
 
+		bool o_ta = older && !o->pend_ta && (s32)(get32(agx, o->stamps) - o->ta_stamp) >= 0;
+		u32 gap = READ_ONCE(pipe_gap_us);
+		s64 since;
+
 		if (!READ_ONCE(agx->fl[n].fence))
 			rs->pend_ta = rs->pend_frag = false;
+		if (o_ta && !o->ta_seen) {
+			o->ta_seen = true;
+			o->ta_done = ktime_get();
+		}
+		if (rs->pend_ta && o_ta && gap && o->ctx == rs->ctx) {
+			since = ktime_us_delta(ktime_get(), o->ta_done);
+			if (since < gap) {
+				hrtimer_start(&agx->gap_timer, us_to_ktime(gap - since),
+					      HRTIMER_MODE_REL);
+				o_ta = false;
+			}
+		}
 		if (rs->pend_ta &&
-		    (!older || (!o->pend_ta && (s32)(get32(agx, o->stamps) - o->ta_stamp) >= 0))) {
+		    (!older || (o_ta &&
+				!(o->ctx == rs->ctx && agx_same_ctx_waits(agx, rs->ctx))))) {
 			rs->pend_ta = false;
 			if (rs->pend_init)
 				agx_push(agx, &agx->taq, rs->pend_rc->init);
@@ -1287,6 +1342,23 @@ static void agx_pending(struct agx_device *agx)
 			agx_kick(agx, &agx->fragq, CH_3D, EV_3D + n);
 		}
 	}
+}
+
+static void agx_gap_work(struct work_struct *w)
+{
+	struct agx_device *agx = container_of(w, struct agx_device, gap_work);
+
+	mutex_lock(&agx->q_lock);
+	agx_pending(agx);
+	mutex_unlock(&agx->q_lock);
+}
+
+static enum hrtimer_restart agx_gap_timer(struct hrtimer *t)
+{
+	struct agx_device *agx = container_of(t, struct agx_device, gap_timer);
+
+	queue_work(system_highpri_wq, &agx->gap_work);
+	return HRTIMER_NORESTART;
 }
 
 /*
@@ -1367,6 +1439,8 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	rs->pend_init = init_every || !rs->inited;
 	rs->inited = true;
 	rs->pend_rc = rc;
+	rs->ctx = ctx;
+	rs->ta_seen = false;
 	rs->pend_ta = rs->pend_frag = true;
 	agx_pending(agx);
 	mutex_unlock(&agx->q_lock);
@@ -1735,6 +1809,7 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->grow_lock);
 	mutex_init(&agx->rec_lock);
+	agx_gap_init(agx);
 	mutex_init(&agx->dep_lock);
 	agx_build(agx, init, table, table_pa);
 	ret = agx_vm_map_chunk(agx);
@@ -1800,4 +1875,44 @@ void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx)
 	wmb();
 	WRITE_ONCE(*(u32 *)(agx->buf + agx->gen + ctx * 4),
 		   READ_ONCE(*(u32 *)(agx->buf + agx->gen_fw + ctx * 4)) + BIT(22));
+}
+
+/*
+ * After pages were added where nothing was mapped. The firmware's flush
+ * (0x259b0, 0x25ad4) has three kinds, by the highest field of the generation
+ * that differs from its copy: bits 31:22 the whole context, 21:12 and 11:0
+ * less. The whole-context kind, asked for while a render of that context is
+ * running, makes that render draw garbage (RUN523: Chrome video frames with
+ * smeared texture coordinates), so ask only for the level that changed:
+ * 1 a page catalogue entry, 2 a page directory entry, 3 page table entries.
+ * agx.flush_levels=0: always the whole context, as before.
+ */
+unsigned int agx_flush_levels;
+module_param_named(flush_levels, agx_flush_levels, uint, 0644);
+
+void agx_fw_flush_tlb_level(struct agx_device *agx, u32 ctx, int level)
+{
+	u32 *gen = agx->buf + agx->gen + ctx * 4;
+	u32 fw = READ_ONCE(*(u32 *)(agx->buf + agx->gen_fw + ctx * 4));
+	u32 cur = READ_ONCE(*gen), shift = level == 2 ? 12 : 0;
+	u32 mask = (level == 2 ? 0x3ff : 0xfff) << shift, f;
+
+	if (level <= 1 || !READ_ONCE(agx_flush_levels)) {
+		agx_fw_flush_tlb(agx, ctx);
+		return;
+	}
+	/* a pending flush of a higher level covers this one */
+	if ((cur ^ fw) & (~0U << (level == 2 ? 22 : 12)))
+		return;
+	f = (cur & mask) + (1 << shift);
+	if (!((f ^ fw) & mask))
+		f += 1 << shift;
+	wmb();
+	WRITE_ONCE(*gen, (cur & ~mask) | (f & mask));
+}
+
+void agx_gap_init(struct agx_device *agx)
+{
+	INIT_WORK(&agx->gap_work, agx_gap_work);
+	hrtimer_setup(&agx->gap_timer, agx_gap_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 }

@@ -79,6 +79,7 @@ static int agx_set_pte(struct agx_vm *vm, u64 va, u64 pte)
 	u32 i2 = (va >> 14) & (PT_ENTRIES - 1);
 	struct agx_pd *pd = vm->pd[i0];
 	struct agx_pt *pt;
+	int level = 3;	/* 1: page catalogue entry, 2: page directory entry, 3: page table entry */
 
 	if (!pd) {
 		if (!pte)
@@ -93,6 +94,7 @@ static int agx_set_pte(struct agx_vm *vm, u64 va, u64 pte)
 		}
 		vm->pd[i0] = pd;
 		WRITE_ONCE(*pc_entry(vm, i0), (pd->dma >> 12) << 4 | 1);
+		level = 1;
 	}
 	pt = &pd->pt[i1];
 	if (!pt->cpu) {
@@ -102,9 +104,10 @@ static int agx_set_pte(struct agx_vm *vm, u64 va, u64 pte)
 		if (!pt->cpu)
 			return -ENOMEM;
 		WRITE_ONCE(pd->cpu[i1], pt->dma | 3);
+		level = min(level, 2);
 	}
 	WRITE_ONCE(pt->cpu[i2], pte);
-	return 0;
+	return pte ? level : 0;
 }
 
 /*
@@ -182,6 +185,8 @@ struct agx_vm *agx_vm_create(struct agx_device *agx, u64 kernel_start, u64 kerne
 
 	vm->scratch = dma_alloc_coherent(agx->dev, AGX_PAGE, &vm->scratch_dma, GFP_KERNEL);
 	ret = vm->scratch ? agx_set_pte(vm, kernel_start, vm->scratch_dma | AGX_PTE_VALID) : -ENOMEM;
+	if (ret > 0)
+		ret = 0;
 	if (ret) {
 		agx_vm_put(vm);
 		return ERR_PTR(ret);
@@ -309,7 +314,8 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 	struct agx_mapping *m;
 	u64 pte_flags = AGX_PTE_VALID | (write ? 0 : AGX_PTE_RO);
 	u64 va = addr, skip = offset;
-	int i, ret;
+	bool replaced = false;
+	int i, ret, level = 3;
 
 	if (!range || !IS_ALIGNED(offset | range | addr, AGX_PAGE) || !in_vm(addr, range) ||
 	    offset >= obj->size || (!single && range > obj->size - offset))
@@ -338,6 +344,7 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 		ret = cut(vm, addr, range);
 		if (ret)
 			goto err_clear;
+		replaced = true;
 	}
 
 	for_each_sgtable_dma_sg(sgt, sg, i) {
@@ -353,8 +360,9 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 		skip = 0;
 		for (; len && va < addr + range; va += AGX_PAGE) {
 			ret = agx_set_pte(vm, va, dma | pte_flags);
-			if (ret)
+			if (ret < 0)
 				goto err_clear;
+			level = min(level, ret);
 			if (!single) {
 				len -= AGX_PAGE;
 				dma += AGX_PAGE;
@@ -372,7 +380,16 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 	m->addr = addr;
 	m->range = range;
 	list_add(&m->node, &vm->mappings);
-	agx_fw_flush_tlb(vm->agx, vm->ctx);
+	/*
+	 * RUN523: pages added where nothing was mapped need no flush, the TLB
+	 * holds no entry for them. The firmware flushes as it starts the
+	 * context's next job, and a render of the same context that is still
+	 * running then draws garbage for a few tiles (agx.bind_flush=1: as before).
+	 */
+	if (replaced)
+		agx_fw_flush_tlb(vm->agx, vm->ctx);
+	else if (READ_ONCE(agx_bind_flush))
+		agx_fw_flush_tlb_level(vm->agx, vm->ctx, level);
 	mutex_unlock(&vm->lock);
 	return 0;
 
