@@ -103,6 +103,17 @@ config TOUCHSCREEN_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called resistive-adc-touch.ko.
 
+config TOUCHSCREEN_APPLE_MT_SPI
+	tristate "Apple multitouch over SPI, T8020"
+	depends on SPI && I2C && (ARCH_APPLE || COMPILE_TEST)
+	help
+	  Say Y here if you have an iPhone with an A12 SoC and want its
+	  touchscreen. It needs the controller firmware, made from the IPSW
+	  with tools/mtfw.py.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called apple-mt-spi.
+
 config TOUCHSCREEN_APPLE_Z2
 	tristate "Apple Z2 touchscreens"
 	depends on SPI && (ARCH_APPLE || COMPILE_TEST)
