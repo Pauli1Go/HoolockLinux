@@ -270,13 +270,30 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 	struct sio_chan *siochan = to_sio_chan(chan);
 	struct sio_tx *siotx = NULL;
 	int i, nperiods = buf_len / period_len;
+	int used = bitmap_weight(siochan->host->desc_allocated, SIO_NO_DESC_SLOTS);
 
-	if (direction != sio_chan_direction(siochan->no))
+	if (direction != sio_chan_direction(siochan->no)) {
+		dev_warn_ratelimited(siochan->host->dev, "chan %d: prep with direction %d\n",
+				     siochan->no, direction);
 		return NULL;
+	}
+
+	/* RUN522: who still holds descriptors when a stream starts? */
+	if (used)
+		dev_warn_ratelimited(siochan->host->dev,
+			"chan %d: prep of %d periods with %d descriptors in use; current tx %p terminated %d inflight %d, work %s\n",
+			siochan->no, nperiods, used, siochan->current_tx,
+			siochan->current_tx ? siochan->current_tx->terminated : -1,
+			siochan->current_tx ? siochan->current_tx->ninflight : -1,
+			work_busy(&siochan->terminate_wq) ? "busy" : "idle");
 
 	siotx = kzalloc(struct_size(siotx, siodesc, nperiods), GFP_NOWAIT);
-	if (!siotx)
+	if (!siotx) {
+		dev_warn_ratelimited(siochan->host->dev,
+			"chan %d: no memory for %d periods (buffer %zu, period %zu)\n",
+			siochan->no, nperiods, buf_len, period_len);
 		return NULL;
+	}
 
 	init_completion(&siotx->done);
 	siotx->period_len = period_len;
@@ -287,6 +304,9 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 
 		siotx->siodesc[i] = d = sio_alloc_desc(siochan->host);
 		if (!d) {
+			dev_warn_ratelimited(siochan->host->dev,
+				"chan %d: out of descriptors at period %d of %d (buffer %zu, period %zu), %d were in use\n",
+				siochan->no, i, nperiods, buf_len, period_len, used);
 			siotx->vd.tx.chan = &siochan->vc.chan;
 			sio_tx_free(&siotx->vd);
 			return NULL;
@@ -739,7 +759,7 @@ static int sio_alloc_shmem(struct sio_data *sio)
 		return -ENOMEM;
 
 	sio->shmem_desc_base = (struct sio_coproc_desc *) (sio->shmem + 56);
-	sio->desc_allocated = devm_kzalloc(sio->dev, SIO_NO_DESC_SLOTS / 32,
+	sio->desc_allocated = devm_kzalloc(sio->dev, BITS_TO_LONGS(SIO_NO_DESC_SLOTS) * sizeof(long),
 					   GFP_KERNEL);
 	if (!sio->desc_allocated)
 		return -ENOMEM;

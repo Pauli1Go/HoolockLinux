@@ -28,6 +28,8 @@ static const u8 bmi282_init[][2] = {
 struct bmi282_data {
 	struct spi_device *spi;
 	struct iio_mount_matrix orientation;
+	s16 last[8];	/* last good sample, by register */
+	u8 have;
 };
 
 static const struct iio_mount_matrix *
@@ -70,14 +72,28 @@ static int bmi282_read_raw(struct iio_dev *indio_dev,
 	struct bmi282_data *data = iio_priv(indio_dev);
 	u8 reg = BMI282_READ | chan->address;
 	__le16 raw;
-	int ret;
+	int ret, i;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
+		/*
+		 * The bus loses a transfer now and then. An error here reaches
+		 * iio-sensor-proxy as a missing axis and turns the screen, so
+		 * try again and then fall back on the last good sample.
+		 */
+		i = (chan->address >> 1) & 7;
 		ret = spi_write_then_read(data->spi, &reg, 1, &raw, 2);
 		if (ret)
-			return ret;
+			ret = spi_write_then_read(data->spi, &reg, 1, &raw, 2);
+		if (ret) {
+			if (!(READ_ONCE(data->have) & BIT(i)))
+				return ret;
+			*val = READ_ONCE(data->last[i]);
+			return IIO_VAL_INT;
+		}
 		*val = (s16)le16_to_cpu(raw);
+		WRITE_ONCE(data->last[i], *val);
+		data->have |= BIT(i);
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		*val = 0;

@@ -136,6 +136,7 @@
 #define APPLE_SPI_TIMEOUT_MS		200
 
 struct apple_spi {
+	u32 stalls;
 	void __iomem      *regs;        /* MMIO register address */
 	struct clk        *clk;         /* bus clock */
 	struct completion done;         /* wake-up from interrupt */
@@ -492,7 +493,13 @@ static int apple_spi_legacy_run(struct spi_controller *ctlr, u32 cfg,
 		msecs_to_jiffies(APPLE_SPI_TIMEOUT_MS + ms);
 	u32 tx_left = words, rx_left = words;
 	u32 status, n, v;
+	bool late = false;
+	const u8 *tx0 = *tx;
+	ktime_t stall_at;
+	int restarts = 0;
 
+again:
+	stall_at = ktime_add_ms(ktime_get(), ms + 5);
 	reg_write(spi, APPLE_SPI_STATUS, APPLE_SPI_LEGACY_STATUS_CLEAR);
 	reg_write(spi, APPLE_SPI_CFG, cfg);
 	reg_write(spi, APPLE_SPI_TXCNT, words);
@@ -501,15 +508,42 @@ static int apple_spi_legacy_run(struct spi_controller *ctlr, u32 cfg,
 		  APPLE_SPI_CTRL_TX_RESET | APPLE_SPI_CTRL_RX_RESET);
 
 	while (rx_left) {
-		if (time_after(jiffies, timeout)) {
-			dev_err(&ctlr->dev, "transfer timed out (%u tx, %u rx left)\n",
-				tx_left, rx_left);
+		/*
+		 * This loop can be scheduled away for longer than the timeout,
+		 * so look at the FIFOs once more after the deadline has passed.
+		 */
+		if (late) {
+			dev_err_ratelimited(&ctlr->dev,
+				"transfer timed out (%u tx, %u rx left, status %#x ctrl %#x)\n",
+				tx_left, rx_left, reg_read(spi, APPLE_SPI_STATUS),
+				reg_read(spi, APPLE_SPI_CTRL));
 			reg_write(spi, APPLE_SPI_CTRL, 0);
 			return -ETIMEDOUT;
 		}
+		late = time_after(jiffies, timeout);
 
 		status = reg_read(spi, APPLE_SPI_STATUS);
 		reg_write(spi, APPLE_SPI_STATUS, status);
+
+		/*
+		 * Now and then the block sits there with the whole transfer in
+		 * its TX FIFO and RUN set, and never clocks a bit (status 0xb0
+		 * for two words). Nothing has reached the device, so start the
+		 * run again.
+		 */
+		if (words <= APPLE_SPI_FIFO_DEPTH && !tx_left && rx_left == words &&
+		    FIELD_GET(APPLE_SPI_LEGACY_STATUS_TXLVL, status) == words &&
+		    !FIELD_GET(APPLE_SPI_LEGACY_STATUS_RXLVL, status) &&
+		    restarts < 3 && ktime_after(ktime_get(), stall_at)) {
+			reg_write(spi, APPLE_SPI_CTRL, 0);
+			restarts++;
+			if (is_power_of_2(++spi->stalls))
+				dev_info(&ctlr->dev, "%u transfers stalled before their first word and were restarted (status %#x)\n",
+					 spi->stalls, status);
+			tx_left = words;
+			*tx = tx0;
+			goto again;
+		}
 
 		n = min(FIELD_GET(APPLE_SPI_LEGACY_STATUS_RXLVL, status), rx_left);
 		rx_left -= n;
