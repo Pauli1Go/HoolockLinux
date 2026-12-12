@@ -37,6 +37,7 @@ struct ausb_usbphy {
 	void __iomem *base;
 	void __iomem *complex;
 	struct phy_provider *phy_provider;
+	bool complex_ctl_clear;
 	u32 cfg0_device;
 	u32 cfg1_device;
 	u32 cfg0_host;
@@ -117,7 +118,15 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 	 * asynchronous SError that only E cores report, which showed up as a
 	 * random SMP hang.
 	 */
-	set32(aphy->complex + AUSB_COMPLEX_CTL, AUSB_COMPLEX_CTL_EN);
+	/*
+	 * T8027 (A12Z) has dwc2 and a dwc3 DRD behind one PHY. iBSS clears
+	 * CTL bits 2:0 before it runs DFU on the dwc2; with bit 0 set the dwc2
+	 * sees bus resets but its replies never reach the wire.
+	 */
+	if (aphy->complex_ctl_clear)
+		clear32(aphy->complex + AUSB_COMPLEX_CTL, 0x7);
+	else
+		set32(aphy->complex + AUSB_COMPLEX_CTL, AUSB_COMPLEX_CTL_EN);
 
 	/*
 	 * The two top bits of this widget register are the DMA enables,
@@ -213,6 +222,7 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 		return -ENODEV;
 
 	aphy->dev = dev;
+	aphy->complex_ctl_clear = of_device_is_compatible(np, "apple,t8027-ausb-phy");
 
 	aphy->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(aphy->base))
