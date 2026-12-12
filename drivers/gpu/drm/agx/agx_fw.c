@@ -27,6 +27,9 @@
  * are pinned below. The top pstate, 1098 MHz, gets the phone hot under a
  * long load, so the default stops at 740 MHz, about half the power.
  */
+static bool stop_before_init = true;
+module_param(stop_before_init, bool, 0644);
+
 static unsigned int max_pstate = 4;
 module_param(max_pstate, uint, 0444);
 MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
@@ -1003,11 +1006,19 @@ static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 		u64 iova = le64_to_cpu(agx->segs[i].iova);
 		u32 size = le32_to_cpu(agx->segs[i].size);
 
+		u64 phys = le64_to_cpu(agx->segs[i].phys);
+
+		/* the G11G firmware (J417) names its buffers by physical address */
+		if (bfr->iova >= phys && bfr->iova + bfr->size <= phys + size) {
+			bfr->buffer = devm_memremap(agx->dev, bfr->iova, bfr->size,
+						    MEMREMAP_WB);
+			return PTR_ERR_OR_ZERO(bfr->buffer);
+		}
 		if (bfr->iova < iova || bfr->iova + bfr->size > iova + size)
 			continue;
 
-		bfr->buffer = devm_memremap(agx->dev, le64_to_cpu(agx->segs[i].phys) +
-					    bfr->iova - iova, bfr->size, MEMREMAP_WB);
+		bfr->buffer = devm_memremap(agx->dev, phys + bfr->iova - iova,
+					    bfr->size, MEMREMAP_WB);
 		return PTR_ERR_OR_ZERO(bfr->buffer);
 	}
 
@@ -1068,17 +1079,26 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	if (IS_ERR(agx->rtk))
 		return dev_err_probe(dev, PTR_ERR(agx->rtk), "RTKit init failed\n");
 
+	dev_info(dev, "step: ASC cpu control reads %#x, setting RUN\n",
+		 readl(asc + ASC_CPU_CONTROL));
+	msleep(300);
 	writel(ASC_CPU_CONTROL_RUN, asc + ASC_CPU_CONTROL);
+	dev_info(dev, "step: RUN set, RTKit boot\n");
+	msleep(300);
 
 	ret = apple_rtkit_boot(agx->rtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "firmware did not boot\n");
+	dev_info(dev, "step: RTKit booted, starting endpoints\n");
+	msleep(300);
 	ret = apple_rtkit_start_ep(agx->rtk, EP_MSGS);
 	if (!ret)
 		ret = apple_rtkit_start_ep(agx->rtk, EP_INTS);
 	if (ret)
 		return dev_err_probe(dev, ret, "endpoints did not start\n");
 	msleep(500);
+	dev_info(dev, "step: endpoints up, building init block\n");
+	msleep(300);
 
 	init = dmam_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
 	table = dmam_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
@@ -1092,12 +1112,20 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 		return ret;
 	wmb();
 	WRITE_ONCE(agx->ready, true);
+	if (stop_before_init) {
+		dev_info(dev, "stopping before the init block (agx.stop_before_init)\n");
+		return -ECANCELED;
+	}
+	dev_info(dev, "step: sending init block\n");
+	msleep(300);
 
 	apple_rtkit_send_message(agx->rtk, EP_MSGS, MSG_INIT | init_pa, NULL, false);
 	ret = readx_poll_timeout(READ_ONCE, *(u32 *)(buf + agx->C + 0xb198), v, v,
 				 10000, 2000000);
 	if (ret)
 		return dev_err_probe(dev, ret, "firmware did not take the init block\n");
+	dev_info(dev, "step: init block taken, device control\n");
+	msleep(300);
 
 	/*
 	 * Device control type 0x1b only stores its argument, but it also

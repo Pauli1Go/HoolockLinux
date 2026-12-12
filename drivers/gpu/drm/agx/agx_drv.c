@@ -23,6 +23,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_syncobj.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/delay.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
@@ -761,6 +762,13 @@ static void agx_sched_fini(void *sched)
 	drm_sched_fini(sched);
 }
 
+/*
+ * J417 bring-up: with agx.autostart=0 nothing is touched at boot. Set it to 1
+ * and bind the device by hand to start the firmware, once per boot.
+ */
+static bool autostart;
+module_param(autostart, bool, 0644);
+
 static int agx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -768,6 +776,11 @@ static int agx_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *asc;
 	int len, ret;
+
+	if (!autostart) {
+		dev_info(dev, "not started (agx.autostart=0)\n");
+		return -ENODEV;
+	}
 
 	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
 	if (IS_ERR(agx))
@@ -808,12 +821,16 @@ static int agx_probe(struct platform_device *pdev)
 	if (!agx->pd_pool || !agx->pt_pool)
 		return -ENOMEM;
 
+	dev_info(dev, "step: power domain on (%d segments)\n", agx->nsegs);
+	msleep(300);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
+	dev_info(dev, "step: power domain is on\n");
+	msleep(300);
 
 	ret = agx_fw_init(agx, asc);
 	if (ret)
@@ -844,8 +861,6 @@ static struct platform_driver agx_driver = {
 	.driver = {
 		.name = "agx",
 		.of_match_table = agx_of_match,
-		/* The firmware cannot be restarted. */
-		.suppress_bind_attrs = true,
 	},
 	.probe = agx_probe,
 };
