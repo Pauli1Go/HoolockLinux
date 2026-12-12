@@ -155,6 +155,8 @@ struct apple_h11p {
 	/* optional: switched with the pipe, so a blanked screen is dark */
 	struct backlight_device *backlight;
 	bool flip_pending;
+	/* when the plane was last committed, see apple_h11p_commit_gap() */
+	ktime_t last_commit;
 	u32 next_surface;
 	u32 next_stride;
 	u32 next_format;
@@ -177,13 +179,40 @@ module_param(flip_delay, uint, 0644);
 static bool flip_in_irq = true;
 module_param(flip_in_irq, bool, 0644);
 
+/*
+ * Switching the screen off and on again quickly could leave it solid red
+ * until reboot: the pipe underran at the end of a frame and stopped for good
+ * (underrun status, IRQ bit 3; red is the timing generator's fill colour).
+ * Apple's driver has no way out of that state short of powering the pipe
+ * down, so it must not happen. Enabling used to commit the plane three times
+ * in a row with 1542 table writes in between; now a commit from process
+ * context keeps a frame's distance from the one before it, and enabling is
+ * one commit.
+ */
+static unsigned int commit_gap_ms = 25;
+module_param(commit_gap_ms, uint, 0644);
+
+static void apple_h11p_commit_gap(struct apple_h11p *h11p)
+{
+	s64 since = ktime_ms_delta(ktime_get(), h11p->last_commit);
+
+	if (since >= 0 && since < commit_gap_ms)
+		msleep(commit_gap_ms - since);
+}
+
+static void apple_h11p_commit(struct apple_h11p *h11p)
+{
+	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
+	h11p->last_commit = ktime_get();
+}
+
 static void apple_h11p_write_flip(struct apple_h11p *h11p, u32 surface,
 				  u32 stride, u32 format)
 {
 	writel(surface, h11p->write + GP_SURFACE);
 	writel(stride, h11p->write + GP_STRIDE);
 	writel(format, h11p->write + GP_FORMAT);
-	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
+	apple_h11p_commit(h11p);
 
 	h11p->live_surface = surface;
 	h11p->live_stride = stride;
@@ -458,7 +487,7 @@ static void apple_h11p_set_degamma(struct apple_h11p *h11p)
 		writel(GP_BYPASS_CSC | GP_BYPASS_MATRIX | GP_BYPASS_REGAMMA,
 		       h11p->write + GP_COLOR_BYPASS);
 	}
-	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
+	apple_h11p_commit(h11p);
 }
 
 static struct apple_h11p *apple_h11p_the_one;
@@ -467,8 +496,10 @@ static int apple_h11p_degamma_set(const char *val, const struct kernel_param *kp
 {
 	int ret = param_set_bool(val, kp);
 
-	if (!ret && apple_h11p_the_one)
+	if (!ret && apple_h11p_the_one) {
+		apple_h11p_commit_gap(apple_h11p_the_one);
 		apple_h11p_set_degamma(apple_h11p_the_one);
+	}
 	return ret;
 }
 
@@ -484,8 +515,11 @@ static void apple_h11p_scanout(struct apple_h11p *h11p, bool on)
 
 	writel(on ? ctrl | GP_CTRL_ENABLE : ctrl & ~GP_CTRL_ENABLE,
 	       h11p->write + GP_CTRL);
-	writel(GP_COMMIT_PLANE0, h11p->write + GP_COMMIT);
 }
+
+/* The tables and the bypass word stay as they are while the plane is off; this is for testing only. */
+static bool degamma_on_enable;
+module_param(degamma_on_enable, bool, 0644);
 
 static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 				   struct drm_crtc_state *crtc_state,
@@ -493,9 +527,28 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 {
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 
+	u32 surface = h11p->live_surface, stride = h11p->live_stride;
+	u32 format = h11p->live_format;
+
+	if (plane_state && plane_state->fb) {
+		surface = lower_32_bits(drm_fb_dma_get_gem_addr(plane_state->fb, plane_state, 0));
+		stride = plane_state->fb->pitches[0];
+		format = plane_state->fb->format->format == DRM_FORMAT_XRGB2101010 ?
+			 GP_FORMAT_XRGB2101010 : GP_FORMAT_XRGB8888;
+	}
+	/* plane on and what it shows in a single commit, a frame after the last one */
+	apple_h11p_commit_gap(h11p);
+	if (degamma_on_enable) {
+		apple_h11p_set_degamma(h11p);
+		apple_h11p_commit_gap(h11p);
+	}
 	apple_h11p_scanout(h11p, true);
-	apple_h11p_set_degamma(h11p);
-	apple_h11p_flip(h11p, plane_state);
+	if (plane_state && plane_state->fb)
+		apple_h11p_write_flip(h11p, surface, stride, format);
+	else
+		apple_h11p_commit(h11p);
+	/* the frame interrupt may commit a flip as soon as vblank is on */
+	apple_h11p_commit_gap(h11p);
 	drm_panel_enable(h11p->panel);
 	backlight_enable(h11p->backlight);
 	drm_crtc_vblank_on(&pipe->crtc);
@@ -521,7 +574,10 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 	drm_crtc_vblank_off(&pipe->crtc);
 	backlight_disable(h11p->backlight);
 	drm_panel_disable(h11p->panel);
+	/* the frame interrupt may just have committed a flip */
+	apple_h11p_commit_gap(h11p);
 	apple_h11p_scanout(h11p, false);
+	apple_h11p_commit(h11p);
 }
 
 static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
