@@ -50,6 +50,31 @@ static const struct kernel_param_ops max_pstate_ops = {
 	.get = param_get_uint,
 };
 module_param_cb(max_pstate, &max_pstate_ops, &max_pstate, 0644);
+
+/*
+ * The firmware powers the GPU down by itself after this many of its 16 ms
+ * background ticks without work, and up again for the next job; 0 (what the
+ * driver always wrote) never. RegionC +0x34 switches it on, +0xb38c is the
+ * delay; the firmware copies both every tick (analysis of g11g 20G81,
+ * 0x2a5d0..0x2aa80). +0x38 has to stay 0.
+ */
+static unsigned int idle_off = 6;	/* about 100 ms */
+static void agx_write_idle_off(struct agx_device *agx);
+
+static int idle_off_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret && pstate_agx)
+		agx_write_idle_off(pstate_agx);
+	return ret;
+}
+
+static const struct kernel_param_ops idle_off_ops = {
+	.set = idle_off_set,
+	.get = param_get_uint,
+};
+module_param_cb(idle_off, &idle_off_ops, &idle_off, 0644);
 MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 
 /* Send InitBuffer before every TA job (0: only before the first) */
@@ -172,6 +197,7 @@ module_param(ktrace, uint, 0444);
 #define CH_DEVCTRL		12
 #define CH_EVENT		13
 #define CH_KTRACE		15
+#define CH_STATS		16
 #define NR_CHANNELS		17
 
 #define ASC_CPU_CONTROL		0x44
@@ -260,6 +286,17 @@ static u32 fw_off(u64 va)
  * Power limits in pstate * 100, the controller's output scale and the highest
  * pstate, see the comments in the hwdata setup below.
  */
+static void agx_write_idle_off(struct agx_device *agx)
+{
+	u32 ticks = READ_ONCE(idle_off);
+
+	if (!ticks)
+		put32(agx, agx->C + 0x34, 0);
+	put32(agx, agx->C + 0xb38c, ticks);
+	if (ticks)
+		put32(agx, agx->C + 0x34, 1);
+}
+
 static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb)
 {
 	static const u16 lim[] = {
@@ -463,6 +500,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * has a new message, unless this is set (FUN_000075fc, FUN_0000e048).
 	 */
 	put32(agx, C + 0x8970, 1);
+	agx_write_idle_off(agx);
 
 	/* Mem-desc table: va, pa >> 12, 0, 16K pages, flags */
 	put_unaligned_le64(AGX_CHUNK_VA, table);
@@ -500,11 +538,16 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put_unaligned_le64(cached ? 2 : 1, init + 0x14 * 8);
 }
 
-/* Event and KTrace: mark everything read, so the rings never fill. */
+/*
+ * Event, KTrace and statistics: mark everything read, so the rings never
+ * fill. With the statistics ring full (the firmware adds an entry every
+ * 16 ms while the GPU is on) every further entry costs a message to the
+ * host, 60 interrupts a second with nothing to do (RUN534).
+ */
 static void agx_drain(struct agx_device *agx)
 {
 	static const struct { int ch; u32 count; } rings[] = {
-		{ CH_EVENT, 0x100 }, { CH_KTRACE, 0x200 },
+		{ CH_EVENT, 0x100 }, { CH_KTRACE, 0x200 }, { CH_STATS, 0x100 },
 	};
 	int i;
 
