@@ -219,6 +219,7 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+	struct delayed_work power_work;
 };
 
 static enum power_supply_property tps6598x_psy_props[] = {
@@ -1106,6 +1107,21 @@ static int tps6598x_check_mode(struct tps6598x *tps)
 	if (ret)
 		return ret;
 
+	/*
+	 * A12Z (RUN528): after a DFU boot the cd3217 stays in "DFUf" (forced
+	 * DFU, port pinned to USB2 device). Its firmware is running; a cold
+	 * reset brings it back to "APP " without touching the AP, as Apple's
+	 * AppleHPM does ("out of ADFU").
+	 */
+	if (!strcmp(mode, "DFUf")) {
+		dev_info(tps->dev, "controller in mode DFUf, resetting it\n");
+		tps6598x_exec_cmd(tps, "GAID", 0, NULL, 0, NULL);
+		msleep(1500);
+		ret = tps6598x_read32(tps, TPS_REG_MODE, (void *)mode);
+		if (ret)
+			return ret;
+	}
+
 	ret = match_string(modes, ARRAY_SIZE(modes), mode);
 
 	switch (ret) {
@@ -1306,6 +1322,25 @@ static int cd321x_register_port_altmodes(struct cd321x *cd321x)
 	return 0;
 }
 
+static int cd321x_switch_power_state(struct tps6598x *tps, u8 target_state);
+
+static void cd321x_power_work(struct work_struct *work)
+{
+	struct cd321x *cd321x = container_of(to_delayed_work(work),
+					    struct cd321x, power_work);
+	struct tps6598x *tps = &cd321x->tps;
+	u8 state = 0;
+
+	mutex_lock(&tps->lock);
+	if (!tps6598x_read8(tps, TPS_REG_SYSTEM_POWER_STATE, &state) &&
+	    state != TPS_SYSTEM_POWER_STATE_S0) {
+		dev_info(tps->dev, "power state %u, back to S0\n", state);
+		cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	}
+	mutex_unlock(&tps->lock);
+	schedule_delayed_work(&cd321x->power_work, msecs_to_jiffies(2000));
+}
+
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
@@ -1313,6 +1348,8 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	int ret;
 
 	INIT_DELAYED_WORK(&cd321x->update_work, cd321x_update_work);
+	INIT_DELAYED_WORK(&cd321x->power_work, cd321x_power_work);
+	schedule_delayed_work(&cd321x->power_work, msecs_to_jiffies(2000));
 
 	ret = tps6598x_register_port(tps, fwnode);
 	if (ret)
@@ -1776,6 +1813,7 @@ static void cd321x_remove(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	cancel_delayed_work_sync(&cd321x->update_work);
+	cancel_delayed_work_sync(&cd321x->power_work);
 }
 
 static int tps6598x_probe(struct i2c_client *client)
