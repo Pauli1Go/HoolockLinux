@@ -322,6 +322,21 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 		p->g_tx_fifo_size[fifo] = 244;
 }
 
+/*
+ * T8027 (A12Z): RUN477 showed the SETUP packet ACKed but left in the RX FIFO
+ * (GINTSTS.RxFLvl set, data stage never sent) with internal DMA enabled.
+ * iBoot clears the complex DMA remap, so run the core in slave (PIO) mode.
+ */
+static void dwc2_set_apple_t8027_params(struct dwc2_hsotg *hsotg)
+{
+	struct dwc2_core_params *p = &hsotg->params;
+
+	dwc2_set_apple_silicon_params(hsotg);
+	p->g_dma = false;
+	p->g_dma_desc = false;
+	p->host_dma = false;
+}
+
 const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "brcm,bcm2835-usb", .data = dwc2_set_bcm_params },
 	{ .compatible = "hisilicon,hi6220-usb", .data = dwc2_set_his_params },
@@ -366,6 +381,8 @@ const struct of_device_id dwc2_of_match_table[] = {
 	  .data = dwc2_set_stm32mp15_hsotg_params },
 	{ .compatible = "intel,socfpga-agilex-hsotg",
 	  .data = dwc2_set_socfpga_agilex_params },
+	{ .compatible = "apple,t8027-dwc2",
+	  .data = dwc2_set_apple_t8027_params },
 	{ .compatible = "apple,dwc2",
 	  .data = dwc2_set_apple_silicon_params },
 	{},
