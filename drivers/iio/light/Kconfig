@@ -185,6 +185,13 @@ config BH1780
 	  To compile this driver as a module, choose M here: the module will
 	  be called bh1780.
 
+config CT721
+	tristate "Apple CT721 ambient light sensor"
+	depends on I2C
+	help
+	  Say yes here to build support for the six-channel ambient light
+	  sensor found behind the AOP on the iPhone XS and XR. Raw counts only.
+
 config CM32181
 	depends on I2C
 	tristate "CM32181 driver"
