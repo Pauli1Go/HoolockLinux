@@ -65,6 +65,13 @@ config ADIS16550
 	  To compile this driver as a module, choose M here: the module will be
 	  called adis16550.
 
+config BMI282
+	tristate "Bosch BMI282 accelerometer and gyroscope"
+	depends on SPI
+	help
+	  Say yes here to build support for the Apple variant of the Bosch
+	  BMI262 found behind the AOP on the iPhone XS.
+
 source "drivers/iio/imu/bmi160/Kconfig"
 source "drivers/iio/imu/bmi270/Kconfig"
 source "drivers/iio/imu/bmi323/Kconfig"
