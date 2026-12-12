@@ -118,6 +118,13 @@ config MAG3110
 	  To compile this driver as a module, choose M here: the module
 	  will be called mag3110.
 
+config HSCDTD602A
+	tristate "ALPS HSCDTD602A 3-Axis Magnetometer"
+	depends on I2C
+	help
+	  Say yes here to build support for the ALPS HSCDTD602A magnetometer
+	  found behind the AOP on the iPhone XS and XR.
+
 config HID_SENSOR_MAGNETOMETER_3D
 	depends on HID_SENSOR_HUB
 	select IIO_BUFFER
