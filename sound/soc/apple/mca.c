@@ -154,6 +154,8 @@ struct mca_cluster {
 	struct mca_cluster *sync_cl;
 
 	unsigned int bclk_ratio;
+	/* DSP formats: FSYNC is one BCLK long instead of half the frame */
+	bool fsync_pulse;
 
 	/* Masks etc. picked up via the set_tdm_slot method */
 	int tdm_slots;
@@ -659,14 +661,31 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		fpol_inv = 1;
 		bitstart = 0;
 		break;
+	/*
+	 * iOS's AppleMCA2Switch_SyncGenCfg: an audio-data node with a sync
+	 * count (J417's speaker amps: 1) gets phase0 = that many BCLKs high
+	 * and the rest of the frame low, instead of half and half.
+	 */
+	case SND_SOC_DAIFMT_DSP_A:
+		fpol_inv = 1;
+		bitstart = 1;
+		break;
+	case SND_SOC_DAIFMT_DSP_B:
+		fpol_inv = 1;
+		bitstart = 0;
+		break;
 	default:
 		goto err;
 	}
+	cl->fsync_pulse = (fmt & SND_SOC_DAIFMT_FORMAT_MASK) == SND_SOC_DAIFMT_DSP_A ||
+			  (fmt & SND_SOC_DAIFMT_FORMAT_MASK) == SND_SOC_DAIFMT_DSP_B;
 
 	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
 	case SND_SOC_DAIFMT_NB_IF:
 	case SND_SOC_DAIFMT_IB_IF:
-		fpol_inv ^= 1;
+		/* the pulse's polarity is fixed, take only the bit clock edge */
+		if (!cl->fsync_pulse)
+			fpol_inv ^= 1;
 		break;
 	}
 
@@ -809,10 +828,16 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 		/*
 		 * Set up FSYNC duty cycle as even as possible.
 		 */
-		writel_relaxed((bclk_ratio / 2) - 1,
-			       cl->base + REG_SYNCGEN_HI_PERIOD);
-		writel_relaxed(((bclk_ratio + 1) / 2) - 1,
-			       cl->base + REG_SYNCGEN_LO_PERIOD);
+		if (cl->fsync_pulse) {
+			writel_relaxed(0, cl->base + REG_SYNCGEN_HI_PERIOD);
+			writel_relaxed(bclk_ratio - 2,
+				       cl->base + REG_SYNCGEN_LO_PERIOD);
+		} else {
+			writel_relaxed((bclk_ratio / 2) - 1,
+				       cl->base + REG_SYNCGEN_HI_PERIOD);
+			writel_relaxed(((bclk_ratio + 1) / 2) - 1,
+				       cl->base + REG_SYNCGEN_LO_PERIOD);
+		}
 		writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
 			       cl->base + REG_MCLK_CONF);
 
