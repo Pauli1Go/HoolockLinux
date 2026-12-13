@@ -136,6 +136,18 @@ config APDS9999
 	  To compile this driver as a module, choose M here: the
 	  module will be called apds9999.
 
+config APPLE_AOP_ALS
+	tristate "Apple AOP ambient light sensors (CT720)"
+	depends on APPLE_AOP_T8020
+	help
+	  Ambient light sensors of the 2020 iPad Pro read through the
+	  firmware of the always-on processor (AOP), for when the AOP runs
+	  and owns their I2C bus. Same IIO device ("ct720") as the direct
+	  driver.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-aop-als.
+
 config AS73211
 	tristate "AMS AS73211 XYZ color sensor and AMS AS7331 UV sensor"
 	depends on I2C
