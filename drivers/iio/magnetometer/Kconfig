@@ -67,6 +67,16 @@ config ALS31300
 	  To compile this driver as a module, choose M here: the
 	  module will be called als31300.
 
+config APPLE_AOP_COMPASS
+	tristate "Apple AOP magnetometer (HSCDTD602A)"
+	depends on APPLE_AOP_T8020
+	help
+	  Magnetometer of the 2020 iPad Pro read through the firmware of the
+	  always-on processor (AOP).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-aop-compass.
+
 config BMC150_MAGN
 	tristate
 	select IIO_BUFFER
