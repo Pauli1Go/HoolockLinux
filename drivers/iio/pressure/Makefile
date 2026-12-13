@@ -9,6 +9,7 @@ obj-$(CONFIG_ABP2030PA) += abp2030pa.o
 obj-$(CONFIG_ABP2030PA_I2C) += abp2030pa_i2c.o
 obj-$(CONFIG_ABP2030PA_SPI) += abp2030pa_spi.o
 obj-$(CONFIG_ADP810) += adp810.o
+obj-$(CONFIG_APPLE_AOP_PRESSURE) += apple-aop-pressure.o
 obj-$(CONFIG_ROHM_BM1390) += rohm-bm1390.o
 obj-$(CONFIG_BMP280) += bmp280.o
 bmp280-objs := bmp280-core.o bmp280-regmap.o

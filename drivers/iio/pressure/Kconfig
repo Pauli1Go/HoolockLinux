@@ -45,6 +45,16 @@ config ABP2030PA_SPI
 	  will be called abp2030pa_spi and you will also get abp2030pa
 	  for the core module.
 
+config APPLE_AOP_PRESSURE
+	tristate "Apple AOP barometer (BMP284)"
+	depends on APPLE_AOP_T8020
+	help
+	  Barometer of the 2020 iPad Pro read through the firmware of the
+	  always-on processor (AOP).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-aop-pressure.
+
 config ROHM_BM1390
 	tristate "ROHM BM1390GLV-Z pressure sensor driver"
 	depends on I2C
