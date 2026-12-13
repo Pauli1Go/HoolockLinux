@@ -138,6 +138,14 @@ int apple_rtkit_poweroff(struct apple_rtkit *rtk);
 int apple_rtkit_idle(struct apple_rtkit *rtk);
 
 /*
+ * Tell the co-processor the AP's power state (0x20 on, 0x201 idle,
+ * 0x10 quiesced, 0 off) without touching its own power state, and wait for
+ * the acknowledgement. Nothing is sent when the state does not change.
+ * Messages to application endpoints are only possible while the state is on.
+ */
+int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, unsigned int state);
+
+/*
  * Checks if RTKit is running and ready to handle messages.
  */
 bool apple_rtkit_is_running(struct apple_rtkit *rtk);
