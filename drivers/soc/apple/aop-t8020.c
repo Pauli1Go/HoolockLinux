@@ -1,42 +1,85 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * A12 (T8020) always-on processor: load its firmware and boot RTKit.
+ * A12 (T8020) and A12Z (T8027) always-on processor: load its firmware and
+ * boot RTKit.
  *
  * iBoot can preload the AOP, but only when sent aop.img4 with a ticket that
  * lists it, so Linux does the load itself from the raw Mach-O (the payload of
- * Firmware/AOP/aopfw-iphone11aop.im4p):
+ * Firmware/AOP/aopfw-*aop.im4p):
  *
  *  - __TEXT and __DATA go to the AOP SRAM, with 32-bit stores: wider ones
  *    reset the SoC.
- *  - __ETEXT runs from DRAM through dart-aop. The firmware's own page tables
- *    put it at physical address 0, so it is mapped at IOVA 0.
+ *  - __ETEXT (and __EDATA on newer firmware) run from DRAM through dart-aop.
+ *    The firmware's static map has physical address 0 for both and takes
+ *    the real ones from the patchbay keys EC0p and ED0p, i.e. the IOVAs
+ *    given here. Without ED0p __EDATA would land on top of __ETEXT.
  *  - __MISC lists the AP registers the firmware touches, as {u64 addr,
  *    u64 size}. Those accesses come through dart-aop on stream 0 with the
  *    address cut to 32 bits, so each is mapped 1:1 at that IOVA.
- *  - The patchbay in __DATA, packed {fourcc reversed, u32 size, value}, wants
- *    PRNG seed bytes and a nonzero ECID, or the firmware panics in dev_prng.
+ *  - The patchbay in __DATA, packed {fourcc reversed, u32 size, value} and
+ *    located by the image header words at +0x22c (offset) and +0x230
+ *    (size), wants PRNG seed bytes and a nonzero ECID, or the firmware
+ *    panics in dev_prng. iOS fills more keys from the ADT; the ones that
+ *    matter are set below.
  *
- * Nothing talks to the firmware's endpoints yet. While it runs it drives the
- * AOP I2C and SPI masters itself, so the Linux sensor drivers on those buses
- * must be off.
+ * Nothing talks to the firmware's application endpoints yet. While it runs
+ * it drives the AOP I2C and SPI masters itself, so the Linux drivers on
+ * those buses must be off. A running AOP cannot be
+ * stopped and loaded again: the driver leaves a warm AOP alone, cannot be
+ * unbound and, built as a module, cannot be unloaded.
  */
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/random.h>
+#include <linux/sizes.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
 #define AOP_CPU_CONTROL	0x44
 #define AOP_CPU_RUN	BIT(4)
-#define AOP_FW		"apple/aop-iphone11.bin"
 
-/* no app endpoint is spoken to yet; RTKit logs crashes itself */
-static const struct apple_rtkit_ops aop_rtkit_ops = {};
+/* image header: where the patchbay is */
+#define AOP_HDR_PATCHBAY_OFF	0x22c
+#define AOP_HDR_PATCHBAY_SIZE	0x230
+
+#define AOP_ETEXT_IOVA	0x0
+#define AOP_EDATA_IOVA	0x20000
+#define AOP_IOVA_MAP	SZ_16K	/* dart-aop page size */
+#define AOP_IOVA_LIMIT	SZ_1G	/* all of the above; reserved in the DT */
+
+
+struct aop_variant {
+	const char *fw_name;
+	bool edata;		/* firmware needs EC0p/ED0p */
+	u32 aopt, alig, pxen;	/* 0: leave the firmware's default */
+};
+
+static const struct aop_variant aop_t8020 = {
+	.fw_name = "apple/aop-iphone11.bin",
+};
+
+/* values iOS takes from the J417 ADT: aop-target, aop-memory-alignment, enable-doppler */
+static const struct aop_variant aop_t8027 = {
+	.fw_name = "apple/aop-ipad8b.bin",
+	.edata = true,
+	.aopt = 1,
+	.alig = 0x80,
+	.pxen = 1,
+};
+
+struct aop_patch {
+	const char *key;
+	u32 size;
+	const void *val;
+	bool required;
+};
 
 static const u8 *aop_seg(const struct firmware *fw, const char *name, u64 *vm, u64 *len)
 {
@@ -52,7 +95,7 @@ static const u8 *aop_seg(const struct firmware *fw, const char *name, u64 *vm, u
 		if (get_unaligned_le32(lc) == 0x19 && !strncmp(lc + 8, name, 16)) {
 			*vm = get_unaligned_le64(lc + 24);
 			*len = get_unaligned_le64(lc + 48);	/* filesize */
-			if (fileoff + *len > fw->size)
+			if (*len > fw->size || fileoff > fw->size - *len)
 				return NULL;
 			return fw->data + fileoff;
 		}
@@ -84,78 +127,217 @@ static void aop_copy32(void __iomem *dst, const u8 *src, size_t n)
 		writel(get_unaligned_le32(src + i), dst + i);
 }
 
-static int aop_load(struct device *dev, void __iomem *sram, size_t sram_size,
-		    const struct firmware *fw)
+/* Patches the __DATA image; @text is the __TEXT image holding the header. */
+static int aop_patch_data(struct device *dev, const struct aop_variant *var,
+			  const u8 *text, u64 text_len, u8 *data, u64 data_len,
+			  u64 data_off)
 {
-	struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
-	u64 text_vm, data_vm, vm, len, ecid;
-	const u8 *text, *p;
-	u8 prng[32], *data;
-	struct page *pages;
-	int ret;
+	u8 prng[32], nonc[8], ecid[8], ec0p[8], ed0p[8];
+	__le32 aopt = cpu_to_le32(var->aopt), alig = cpu_to_le32(var->alig);
+	__le32 pxen = cpu_to_le32(var->pxen);
+	struct aop_patch patches[] = {
+		{ "PRNG", sizeof(prng), prng, true },
+		{ "ECID", sizeof(ecid), ecid, true },
+		{ "NONC", sizeof(nonc), nonc, false },
+		{ "EC0p", sizeof(ec0p), ec0p, var->edata },
+		{ "ED0p", sizeof(ed0p), ed0p, var->edata },
+		{ "AOPt", 4, &aopt, false },
+		{ "alig", 4, &alig, false },
+		{ "pxen", 4, &pxen, false },
+	};
+	u8 *pb = data;
+	size_t pb_len = data_len;
+	u64 v;
+	int i, ret;
 
-	if (!dom)
-		return -ENODEV;
+	/* the header says where the patchbay is; search all of __DATA if not */
+	if (text_len >= AOP_HDR_PATCHBAY_SIZE + 4) {
+		u32 off = get_unaligned_le32(text + AOP_HDR_PATCHBAY_OFF);
+		u32 size = get_unaligned_le32(text + AOP_HDR_PATCHBAY_SIZE);
 
-	text = aop_seg(fw, "__TEXT", &text_vm, &len);
-	if (!text || len > sram_size)
-		return -EINVAL;
-	aop_copy32(sram, text, len);
-
-	p = aop_seg(fw, "__DATA", &data_vm, &len);
-	if (!p || data_vm < text_vm || data_vm - text_vm + len > sram_size)
-		return -EINVAL;
-	data = kmemdup(p, len, GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
-	get_random_bytes(prng, sizeof(prng));
-	get_random_bytes(&ecid, sizeof(ecid));
-	ecid |= 1;	/* only seeds the DRBG, but 0 is a panic */
-	ret = aop_patch(data, len, "PRNG", prng, sizeof(prng)) ?:
-	      aop_patch(data, len, "ECID", &ecid, sizeof(ecid));
-	if (!ret)
-		aop_copy32(sram + data_vm - text_vm, data, len);
-	kfree(data);
-	if (ret)
-		return dev_err_probe(dev, ret, "no patchbay\n");
-
-	p = aop_seg(fw, "__ETEXT", &vm, &len);
-	if (p && len) {
-		/*
-		 * ponytail: mapped behind the DMA API's back at IOVA 0 and at the
-		 * __MISC addresses below. Its allocator works down from the top of
-		 * the 32-bit space, so it never gets there; reserve them with
-		 * iommu-addresses if that changes.
-		 */
-		pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(len));
-		if (!pages)
-			return -ENOMEM;
-		memcpy(page_address(pages), p, len);
-		ret = iommu_map(dom, 0, page_to_phys(pages), PAGE_ALIGN(len),
-				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-		if (ret)
-			return dev_err_probe(dev, ret, "map __ETEXT\n");
+		if (off >= data_off && size && off - data_off + size <= data_len) {
+			pb = data + (off - data_off);
+			pb_len = size;
+		}
 	}
 
-	p = aop_seg(fw, "__MISC", &vm, &len);
-	for (; p && len >= 16 && get_unaligned_le64(p); p += 16, len -= 16) {
-		u64 addr = ALIGN_DOWN(get_unaligned_le64(p), PAGE_SIZE);
-		u64 end = ALIGN(get_unaligned_le64(p) + get_unaligned_le64(p + 8), PAGE_SIZE);
-		u32 iova = lower_32_bits(addr);
+	/*
+	 * nCal stays at the firmware default 1 (no calibration): iOS writes 0
+	 * and then sends the factory calibration from syscfg, which is not
+	 * available here. With 0 and no calibration the accelerometer, gyro,
+	 * compass and barometer accept their report interval but never report.
+	 */
+	get_random_bytes(prng, sizeof(prng));
+	get_random_bytes(nonc, sizeof(nonc));
+	get_random_bytes(&v, sizeof(v));
+	put_unaligned_le64(v | 1, ecid);	/* only seeds the DRBG, but 0 is a panic */
+	put_unaligned_le64(AOP_ETEXT_IOVA, ec0p);
+	put_unaligned_le64(AOP_EDATA_IOVA, ed0p);
 
-		if (iommu_iova_to_phys(dom, iova))
-			continue;	/* shares a page with the previous range */
-		ret = iommu_map(dom, iova, addr, end - addr,
-				IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO, GFP_KERNEL);
+	for (i = 0; i < ARRAY_SIZE(patches); i++) {
+		const struct aop_patch *p = &patches[i];
+
+		if (p->size == 4 && !get_unaligned((u32 *)p->val))
+			continue;	/* keep the firmware's default */
+		ret = aop_patch(pb, pb_len, p->key, p->val, p->size);
+		if (ret && p->required)
+			return dev_err_probe(dev, ret,
+					     "patchbay has no %s, wrong firmware?\n", p->key);
 		if (ret)
-			return dev_err_probe(dev, ret, "map %#llx\n", addr);
+			dev_dbg(dev, "patchbay has no %s\n", p->key);
 	}
 	return 0;
 }
 
+/* Copies @len bytes into fresh pages and maps them at @iova for the AOP. */
+static int aop_map_dram(struct device *dev, struct iommu_domain *dom, u64 iova,
+			const u8 *src, u64 len, const char *what)
+{
+	size_t size = ALIGN(len, AOP_IOVA_MAP);
+	struct page *pages;
+	dma_addr_t tmp;
+	int ret;
+
+	if (iommu_iova_to_phys(dom, iova) || iommu_iova_to_phys(dom, iova + size - 1))
+		return dev_err_probe(dev, -EBUSY, "%s: IOVA %#llx in use\n", what, iova);
+
+	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(size));
+	if (!pages)
+		return -ENOMEM;
+	memcpy(page_address(pages), src, len);
+
+	/* clean the copy to the point of coherency, in case DMA is not coherent */
+	tmp = dma_map_page(dev, pages, 0, size, DMA_TO_DEVICE);
+	if (dma_mapping_error(dev, tmp)) {
+		__free_pages(pages, get_order(size));
+		return -ENOMEM;
+	}
+	dma_unmap_page(dev, tmp, size, DMA_TO_DEVICE);
+
+	/* ponytail: the pages stay with the AOP for good, like the AOP itself */
+	ret = iommu_map(dom, iova, page_to_phys(pages), size,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret) {
+		__free_pages(pages, get_order(size));
+		return dev_err_probe(dev, ret, "%s: map at %#llx\n", what, iova);
+	}
+	dev_dbg(dev, "%s: %#llx bytes at IOVA %#llx\n", what, len, iova);
+	return 0;
+}
+
+static int aop_load(struct device *dev, const struct aop_variant *var,
+		    void __iomem *sram, size_t sram_size, const struct firmware *fw)
+{
+	struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
+	u64 text_vm, text_len, data_vm, data_len, len, vm;
+	const u8 *text, *p;
+	u8 *data;
+	int ret;
+
+	if (!dom)
+		return dev_err_probe(dev, -ENODEV, "no dart-aop domain (iommus?)\n");
+
+	text = aop_seg(fw, "__TEXT", &text_vm, &text_len);
+	if (!text || text_len > sram_size)
+		return dev_err_probe(dev, -EINVAL, "firmware: no usable __TEXT\n");
+
+	p = aop_seg(fw, "__DATA", &data_vm, &data_len);
+	if (!p || data_vm < text_vm || data_vm - text_vm + data_len > sram_size)
+		return dev_err_probe(dev, -EINVAL, "firmware: no usable __DATA\n");
+	data = kmemdup(p, data_len, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	ret = aop_patch_data(dev, var, text, text_len, data, data_len,
+			     data_vm - text_vm);
+	if (ret) {
+		kfree(data);
+		return ret;
+	}
+
+	/*
+	 * Map the DRAM segments first: the firmware must find them as soon as
+	 * it runs. ponytail: they and the __MISC windows sit behind the DMA
+	 * API's back below 1 GiB; the DT reserves that range with
+	 * iommu-addresses so DMA allocations stay away from it.
+	 */
+	p = aop_seg(fw, "__ETEXT", &vm, &len);
+	if (p && var->edata && len > AOP_EDATA_IOVA - AOP_ETEXT_IOVA) {
+		ret = dev_err_probe(dev, -EINVAL, "firmware: __ETEXT too large\n");
+		goto out;
+	}
+	if (p && len) {
+		ret = aop_map_dram(dev, dom, AOP_ETEXT_IOVA, p, len, "__ETEXT");
+		if (ret)
+			goto out;
+	} else if (var->edata) {
+		ret = dev_err_probe(dev, -EINVAL, "firmware: no __ETEXT\n");
+		goto out;
+	}
+
+	p = aop_seg(fw, "__EDATA", &vm, &len);
+	if (p && len && var->edata) {
+		ret = aop_map_dram(dev, dom, AOP_EDATA_IOVA, p, len, "__EDATA");
+		if (ret)
+			goto out;
+	}
+
+	p = aop_seg(fw, "__MISC", &vm, &len);
+	for (; p && len >= 16 && get_unaligned_le64(p); p += 16, len -= 16) {
+		u64 start = get_unaligned_le64(p), size = get_unaligned_le64(p + 8);
+		u64 addr;
+
+		/* page by page: ranges may share pages with earlier ones */
+		for (addr = ALIGN_DOWN(start, AOP_IOVA_MAP); addr < start + size;
+		     addr += AOP_IOVA_MAP) {
+			u32 iova = lower_32_bits(addr);
+			phys_addr_t old = iommu_iova_to_phys(dom, iova);
+
+			if (old == addr)
+				continue;
+			if (old || iova >= AOP_IOVA_LIMIT ||
+			    (iova < AOP_EDATA_IOVA + AOP_IOVA_MAP)) {
+				ret = dev_err_probe(dev, -EBUSY,
+						    "register %#llx: IOVA %#x in use or not reserved\n",
+						    addr, iova);
+				goto out;
+			}
+			ret = iommu_map(dom, iova, addr, AOP_IOVA_MAP,
+					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO, GFP_KERNEL);
+			if (ret) {
+				dev_err_probe(dev, ret, "map %#llx\n", addr);
+				goto out;
+			}
+		}
+	}
+
+	aop_copy32(sram, text, text_len);
+	aop_copy32(sram + data_vm - text_vm, data, data_len);
+	ret = 0;
+out:
+	kfree(data);
+	if (ret) {
+		unsigned long iova;
+
+		/*
+		 * Undo the maps so that a later probe can map again (nothing
+		 * else lives below AOP_IOVA_LIMIT); the pages of the DRAM
+		 * segments are lost until reboot.
+		 */
+		for (iova = 0; iova < AOP_IOVA_LIMIT; iova += AOP_IOVA_MAP)
+			if (iommu_iova_to_phys(dom, iova))
+				iommu_unmap(dom, iova, AOP_IOVA_MAP);
+	}
+	return ret;
+}
+
+/* no app endpoint is spoken to yet; RTKit logs crashes itself */
+static const struct apple_rtkit_ops aop_rtkit_ops = {};
+
 static int aop_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct aop_variant *var = device_get_match_data(dev);
+	const char *fw_name = var->fw_name;
 	const struct firmware *fw;
 	void __iomem *asc, *sram;
 	struct apple_rtkit *rtk;
@@ -167,55 +349,76 @@ static int aop_probe(struct platform_device *pdev)
 		return PTR_ERR(asc);
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sram");
 	if (!res)
-		return -EINVAL;
-	/* non-posted: the SRAM resets the SoC on posted writes */
+		return dev_err_probe(dev, -EINVAL, "no sram resource\n");
+	/* non-posted (nonposted-mmio): the SRAM resets the SoC on posted writes */
 	sram = devm_ioremap_resource(dev, res);
 	if (IS_ERR(sram))
 		return PTR_ERR(sram);
 
-	/* ponytail: a warm AOP is left alone; stopping and reloading it hangs */
+	/* a warm AOP is left alone; stopping and reloading it hangs */
 	if (readl(asc + AOP_CPU_CONTROL) & AOP_CPU_RUN)
-		return dev_err_probe(dev, -EBUSY, "already running\n");
+		return dev_err_probe(dev, -EBUSY,
+				     "already running; a running AOP cannot be reloaded, reboot to load it\n");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
 
-	ret = request_firmware(&fw, AOP_FW, dev);
-	if (ret)
-		return ret;
-	ret = aop_load(dev, sram, resource_size(res), fw);
-	release_firmware(fw);
-	if (ret)
-		return ret;
-
+	/* first what may defer (the mailbox): the load below is done once */
 	rtk = devm_apple_rtkit_init(dev, NULL, NULL, 0, &aop_rtkit_ops);
 	if (IS_ERR(rtk))
-		return dev_err_probe(dev, PTR_ERR(rtk), "rtkit init\n");
+		return dev_err_probe(dev, PTR_ERR(rtk), "AOP not started: rtkit init\n");
+
+	of_property_read_string(dev->of_node, "firmware-name", &fw_name);
+	ret = request_firmware(&fw, fw_name, dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "AOP not started: no firmware %s\n", fw_name);
+	ret = aop_load(dev, var, sram, resource_size(res), fw);
+	release_firmware(fw);
+	if (ret)
+		return dev_err_probe(dev, ret, "AOP not started: loading %s failed\n", fw_name);
 
 	writel(readl(asc + AOP_CPU_CONTROL) | AOP_CPU_RUN, asc + AOP_CPU_CONTROL);
+	/* not apple_rtkit_wake(): an IOP power message during boot is a panic */
 	ret = apple_rtkit_boot(rtk);
-	if (ret)
-		return dev_err_probe(dev, ret, "rtkit boot\n");
+	if (ret) {
+		/*
+		 * Keep the device (and RTKit with its buffers) bound: the AOP
+		 * may still run and use them. It stays unusable until reboot.
+		 */
+		dev_err(dev, "AOP firmware did not boot (%d); it cannot be retried, reboot\n",
+			ret);
+		return 0;
+	}
+	dev_info(dev, "firmware %s booted\n", fw_name);
 	return 0;
 }
 
 static const struct of_device_id aop_of_match[] = {
-	{ .compatible = "apple,t8020-aop" },
+	{ .compatible = "apple,t8027-aop", .data = &aop_t8027 },
+	{ .compatible = "apple,t8020-aop", .data = &aop_t8020 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, aop_of_match);
 
 static struct platform_driver aop_driver = {
 	.driver = {
-		.name = "aop-t8020",
+		.name = "apple-aop",
 		.of_match_table = aop_of_match,
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = aop_probe,
 };
-module_platform_driver(aop_driver);
 
-MODULE_DESCRIPTION("Apple T8020 AOP loader");
+/* no module_exit: a running AOP cannot be stopped, so the module stays */
+static int __init aop_init(void)
+{
+	return platform_driver_register(&aop_driver);
+}
+module_init(aop_init);
+
+MODULE_DESCRIPTION("Apple T8020/T8027 AOP loader");
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_FIRMWARE(AOP_FW);
+MODULE_FIRMWARE("apple/aop-iphone11.bin");
+MODULE_FIRMWARE("apple/aop-ipad8b.bin");
