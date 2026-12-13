@@ -17,10 +17,12 @@
 #include <linux/aperture.h>
 #include <linux/delay.h>
 #include <linux/backlight.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <drm/drm_modeset_helper.h>
 #include <linux/dma-mapping.h>
+#include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -31,10 +33,13 @@
 #include <linux/ktime.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/seq_file.h>
+#include <linux/string.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <linux/bitfield.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_drv.h>
@@ -101,6 +106,34 @@
  * commit needed (measured on J417).
  */
 #define VFTG_IDLE_SUBFRAMES	0x48050
+#define VFTG_IDLE_MAX		8
+
+/*
+ * More of the timing generator, from the display coprocessor firmware ("APT",
+ * a Cortex-M3 image inside AppleMobileDispH11G) that runs ProMotion on iPadOS.
+ * Its subframe interrupt handler clears bit 8 of 0x4805c (write 1 to clear),
+ * enabled by bit 8 of 0x48060; when it switches the interrupt on it writes
+ * the line within a subframe to 0x48084 (the ADT's
+ * subframe-interrupt-time-lines, 878 of 924) and 0xff0000 to 0x48094. Linux
+ * leaves 0xffff and 0xff there. 0x48708 is the number of lines per subframe,
+ * 0x4870c bits 15:8 the number of active subframes per frame.
+ */
+#define VFTG_IRQ_STATUS		0x4805c
+#define VFTG_IRQ_ENABLE		0x48060
+#define VFTG_SUBFRAME_IRQ	BIT(8)
+#define VFTG_SUBFRAME_LINE	0x48084
+#define VFTG_SUBFRAME_MASK	0x48094
+#define VFTG_LINES_PER_SF	0x48708
+#define VFTG_ACTIVE_SF		0x4870c
+/* timing generator status; bit 16 is taken to be the panel polarity (unconfirmed) */
+#define VFTG_STATUS		0x4803c
+#define VFTG_STATUS_POLARITY	BIT(16)
+/* the firmware's subframe interrupt line (ADT subframe-interrupt-time-lines) */
+#define VFTG_FW_SUBFRAME_LINE	878
+
+/* only traced: the second frame event in the interrupt status, the pipe's frame counter */
+#define IRQ_FRAME_ALT		BIT(21)
+#define PIPE_FRAME_COUNT	0x46038
 
 /*
  * Per plane color stages, from AppleMobileDispH11G (UPBlock_GenPipe_v2). The
@@ -132,6 +165,95 @@ static const s32 apple_h11p_saturation[9] = {
 	-348, 4563, -118,
 	-348, -1172, 5616,
 };
+
+/* how the length of a frame is chosen with VRR, see the vrr_strategy parameter */
+enum {
+	H11P_VRR_FRAME,		/* in the frame interrupt only */
+	H11P_VRR_CUT,		/* longest frame, a flip in the idle part ends it */
+	H11P_VRR_SUBFRAME,	/* one idle subframe at a time, as the firmware does */
+};
+
+struct apple_h11p_vrr_stats {
+	u64 irqs;		/* frame interrupts */
+	u64 frames;		/* frame starts reported to DRM */
+	u64 late;		/* ... from the frame interrupt, the timer was late */
+	u64 flips_irq;		/* flips written in the frame interrupt */
+	u64 flips_cut;		/* ... in the idle part, frame ended early (strategy 1) */
+	u64 flips_step;		/* ... at a subframe step (strategy 2) */
+	u64 cut_deferred;	/* too close to the frame end for a cut */
+	u64 too_late;		/* subframe step after its deadline */
+	u64 extends;		/* idle subframes added at a step */
+	u64 pre_cut;		/* flips during the scan that asked for no idle subframe */
+	u64 sf_events;		/* subframe interrupts seen */
+	u64 match_live;		/* interval matched the idle count in effect */
+	u64 match_next;		/* ... the one written an interrupt earlier */
+	u64 charge_forced;	/* frames shortened for the charge balance */
+	u64 pol_flips;		/* VFTG_STATUS_POLARITY changed between frame interrupts */
+	u32 hist[16];		/* frame interrupt intervals in subframes */
+	u32 last_us[16];
+	unsigned int last_pos;
+};
+
+/*
+ * Variable refresh rate. Everything below the configuration is under
+ * drm.event_lock, as the flip handoff already is.
+ */
+struct apple_h11p_vrr {
+	/* the hardware, from probe */
+	bool usable;
+	u32 sf_ns;		/* one subframe */
+	u32 active_sf;		/* active subframes per frame */
+	u32 lines_per_sf;
+	u32 fixed_idle;		/* idle subframes without VRR (apple,idle-subframes) */
+	u32 dt_min_hz, dt_max_hz;
+	u32 sf_line;		/* line of the subframe interrupt within a subframe, from lead_us */
+	u32 sf_lead_ns;		/* from that interrupt to the end of its subframe */
+	u32 sf_line_saved, sf_mask_saved;
+	int sf_irq;		/* optional "subframe" interrupt, or < 0 */
+	/* from the module parameters, see apple_h11p_vrr_config() */
+	bool configured;
+	unsigned int strategy, latch, min_hz, max_hz, phase_us, lead_us, guard_us;
+	unsigned int charge_limit;	/* subframes, 0: off */
+	bool want_sf_irq;
+	unsigned int n_min, n_max;	/* idle subframes, n_min <= n_max <= 8 */
+	u32 phase_ns, lead_ns, guard_ns;
+	/* state */
+	bool active;
+	bool restore;		/* write fixed_idle at the next frame interrupt */
+	bool sf_irq_on;		/* subframe interrupt armed */
+	u64 frame;		/* frame starts reported to DRM */
+	u64 irq_frame;		/* the frame the last frame interrupt belonged to */
+	ktime_t irq_time;
+	ktime_t idle_start;	/* end of the active subframes of the current frame */
+	ktime_t next_start;	/* start of the next frame as programmed */
+	ktime_t step_boundary;	/* the boundary the step timer is for */
+	ktime_t decided;	/* strategy 2: boundary already decided */
+	unsigned int n_cur;	/* idle subframes the current frame ends after */
+	unsigned int n_hw;	/* what VFTG_IDLE_SUBFRAMES was last set to */
+	unsigned int w1, w2;	/* written in the last two frame interrupts */
+	bool parity;		/* polarity of the current frame, assumed to alternate */
+	bool short_frame;	/* strategy 2: the current frame may not be extended */
+	int charge;		/* subframes shown in one polarity minus the other */
+	u32 pol_last;
+	struct drm_pending_vblank_event *event;
+	u64 event_frame;	/* first frame that shows the event's flip */
+	ktime_t flip_time;	/* when the last flip was handed over */
+	u32 cadence_ns;		/* average time between flips, 0: none */
+	struct hrtimer vbl_timer;	/* start of the next frame */
+	struct hrtimer step_timer;	/* strategy 2: shortly before a boundary */
+	struct apple_h11p_vrr_stats st;
+};
+
+/* one change seen by the register trace in debugfs */
+struct apple_h11p_trace {
+	u32 t_us;
+	u32 irq;		/* IRQ_STATUS; ffffffff marks the write of the cut test */
+	u32 idle;		/* VFTG_IDLE_SUBFRAMES, bits 31:16 status */
+	u32 vftg;		/* VFTG_IRQ_STATUS */
+	u32 count;		/* PIPE_FRAME_COUNT */
+};
+
+#define H11P_TRACE_MAX		512
 
 struct apple_h11p {
 	struct drm_device drm;
@@ -184,6 +306,14 @@ struct apple_h11p {
 	u32 tx_pattern;		/* transmitter pattern register in normal operation */
 	/* end of the current panel power-on or probe snapshot; 0: none, see apple_h11p_expired() */
 	ktime_t aux_deadline;
+	/* DRM wants the frame interrupt; VRR keeps it on as well */
+	bool vblank_on;
+	spinlock_t mask_lock;	/* read-modify-write of IRQ_ENABLE */
+	struct apple_h11p_vrr vrr;
+	/* debugfs register trace */
+	struct mutex trace_lock;
+	struct apple_h11p_trace *trace;
+	unsigned int trace_len, trace_mode, trace_delay_us;
 };
 
 /*
@@ -208,6 +338,53 @@ static unsigned int apple_h11p_flip_delay(void)
  */
 static bool flip_in_irq = true;
 module_param(flip_in_irq, bool, 0644);
+
+/*
+ * Variable refresh rate on the internal panel, see the VRR section below.
+ * Off by default. With it on the connector reports vrr_capable, and while
+ * userspace sets VRR_ENABLED on the CRTC every frame is as long as it needs
+ * to be, from 2 to 2 + 8 subframes of 4.168 ms (120 to 24 Hz). All of these
+ * may be changed at runtime; they are picked up at the next frame interrupt.
+ */
+static bool vrr;
+module_param(vrr, bool, 0644);
+MODULE_PARM_DESC(vrr, "Variable refresh rate on the internal panel (default: off, experimental)");
+
+static unsigned int vrr_strategy = 1;
+module_param(vrr_strategy, uint, 0644);
+MODULE_PARM_DESC(vrr_strategy, "0: frame length set in the frame interrupt, 1: longest frame, a flip ends it at the next subframe boundary (default), 2: extend by one subframe at a time");
+
+static unsigned int vrr_latch;
+module_param(vrr_latch, uint, 0644);
+MODULE_PARM_DESC(vrr_latch, "Strategy 0: 1 predicts the frame after the next instead (default: 0; the hardware is live, see the driver)");
+
+static unsigned int vrr_min_hz = 24;
+module_param(vrr_min_hz, uint, 0644);
+MODULE_PARM_DESC(vrr_min_hz, "Lowest refresh rate with VRR (default: 24)");
+
+static unsigned int vrr_max_hz = 120;
+module_param(vrr_max_hz, uint, 0644);
+MODULE_PARM_DESC(vrr_max_hz, "Highest refresh rate with VRR (default: 120)");
+
+static unsigned int vrr_phase_us;
+module_param(vrr_phase_us, uint, 0644);
+MODULE_PARM_DESC(vrr_phase_us, "Time from the frame interrupt to the end of the active subframes (default: 0, measured on J417)");
+
+static unsigned int vrr_lead_us = 700;
+module_param(vrr_lead_us, uint, 0644);
+MODULE_PARM_DESC(vrr_lead_us, "Strategy 2: decide this long before a subframe boundary (default: 700)");
+
+static unsigned int vrr_guard_us = 250;
+module_param(vrr_guard_us, uint, 0644);
+MODULE_PARM_DESC(vrr_guard_us, "No surface or idle count write this close to a boundary (default: 250)");
+
+static unsigned int vrr_charge_limit = 16;
+module_param(vrr_charge_limit, uint, 0644);
+MODULE_PARM_DESC(vrr_charge_limit, "Shorten frames of one polarity once it leads by this many subframes (default: 16, 0: off)");
+
+static bool vrr_sf_irq;
+module_param(vrr_sf_irq, bool, 0644);
+MODULE_PARM_DESC(vrr_sf_irq, "Strategy 2: arm the timing generator's subframe interrupt and step on it (default: off)");
 
 /*
  * Switching the screen off and on again quickly could leave it solid red
@@ -260,6 +437,8 @@ static int apple_h11p_get_modes(struct drm_connector *connector)
 {
 	struct apple_h11p *h11p = to_h11p(connector->dev);
 
+	/* the parameter may have changed since probe */
+	drm_connector_set_vrr_capable_property(connector, h11p->vrr.usable && READ_ONCE(vrr));
 	return drm_connector_helper_get_modes_fixed(connector, &h11p->mode);
 }
 
@@ -339,7 +518,8 @@ static void apple_h11p_send_event(struct drm_simple_display_pipe *pipe)
 	crtc->state->event = NULL;
 	if (drm_crtc_vblank_get(crtc) != 0) {
 		drm_crtc_send_vblank_event(crtc, event);
-	} else if (apple_h11p_flip_delay() > 1 && !to_h11p(drm)->held_event) {
+	} else if (apple_h11p_flip_delay() > 1 && !to_h11p(drm)->held_event &&
+		   !to_h11p(drm)->vrr.active) {
 		to_h11p(drm)->held_event = event;
 		to_h11p(drm)->held_count = apple_h11p_flip_delay();
 	} else {
@@ -348,42 +528,763 @@ static void apple_h11p_send_event(struct drm_simple_display_pipe *pipe)
 	spin_unlock_irqrestore(&drm->event_lock, flags);
 }
 
-static void apple_h11p_vblank_mask(struct drm_simple_display_pipe *pipe,
-				   bool on)
+/* the frame interrupt is on while DRM wants vblanks or VRR runs or winds down */
+static void apple_h11p_vblank_mask(struct apple_h11p *h11p)
 {
-	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
-	u32 en = readl(h11p->read + IRQ_ENABLE);
+	unsigned long flags;
+	bool on;
+	u32 en;
 
+	/* the flags are read under the lock: the last caller writes the current state */
+	spin_lock_irqsave(&h11p->mask_lock, flags);
+	on = READ_ONCE(h11p->vblank_on) || READ_ONCE(h11p->vrr.active) ||
+	     READ_ONCE(h11p->vrr.restore);
+	en = readl(h11p->read + IRQ_ENABLE);
 	writel(on ? en | IRQ_VBLANK : en & ~IRQ_VBLANK,
 	       h11p->write + IRQ_ENABLE);
+	spin_unlock_irqrestore(&h11p->mask_lock, flags);
 }
 
 static int apple_h11p_enable_vblank(struct drm_simple_display_pipe *pipe)
 {
-	apple_h11p_vblank_mask(pipe, true);
+	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
+
+	WRITE_ONCE(h11p->vblank_on, true);
+	apple_h11p_vblank_mask(h11p);
 	return 0;
 }
 
 static void apple_h11p_disable_vblank(struct drm_simple_display_pipe *pipe)
 {
-	apple_h11p_vblank_mask(pipe, false);
+	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
+
+	WRITE_ONCE(h11p->vblank_on, false);
+	apple_h11p_vblank_mask(h11p);
+}
+
+/*
+ * ---- variable refresh rate ----
+ *
+ * A frame is two active subframes of 924 lines (4.168 ms each) plus however
+ * many idle subframes VFTG_IDLE_SUBFRAMES asks for, up to 8. Without VRR that
+ * number is fixed (0, 120 Hz). With VRR it is chosen per frame, which is what
+ * the display coprocessor does on iPadOS: once per subframe, shortly before
+ * the boundary, it writes "idle subframes so far + 1" to extend the frame by
+ * one more, and stops when a new frame is due. Here the main processor does
+ * the same, without the coprocessor and without its panel charge and
+ * overdrive compensation.
+ *
+ * What the timing generator does, measured on J417 with the register trace
+ * in debugfs (cut test):
+ *  - It compares the register at every subframe boundary ("live"): a frame
+ *    with 8 asked for ends at the next boundary once a smaller count is
+ *    written, even a few microseconds before that boundary.
+ *  - The frame interrupt comes right at the first of these boundaries, the
+ *    end of the active subframes, so that decision is already taken: with 0
+ *    in the register the next frame has started (its blank lines come first,
+ *    which is why a flip written in the interrupt shows in it without
+ *    tearing), with more the first idle subframe runs. vrr_phase_us, the time
+ *    from the interrupt to that boundary, is therefore 0.
+ * So a frame can only be followed by the next one without an idle subframe
+ * if the register is 0 before its interrupt.
+ * The strategies:
+ *  0 writes only in the frame interrupt, where flips are written anyway; the
+ *    length is predicted from the time between flips, so a flip waits one
+ *    frame.
+ *  1 (default) asks for the longest frame and, when a flip arrives in the
+ *    idle part, writes it at once and ends the frame at the next boundary.
+ *    A flip that arrives while the panel is scanned writes 0, the next frame
+ *    then starts at the interrupt and shows it: back to back frames, 120 Hz.
+ *  2 extends one idle subframe at a time from a timer (or the subframe
+ *    interrupt, vrr_sf_irq) shortly before each boundary and writes a waiting
+ *    flip there instead, as the firmware does.
+ *
+ * DRM's vblank is moved to the start of the frame that shows a flip: a timer
+ * at the programmed frame start reports the vblank and sends the flip's
+ * event, so timestamps and the counter follow the real frames. If the timer
+ * has not run by the next frame interrupt, that interrupt reports it (late).
+ * Flips are never written while the panel is scanned out, as before.
+ * debugfs has the state, statistics and a register trace for the open points.
+ */
+
+/* the idle subframes for a refresh rate, the nominal rates rounding to themselves */
+static unsigned int apple_h11p_vrr_idle(struct apple_h11p_vrr *v, unsigned int hz)
+{
+	u64 d = (u64)hz * v->sf_ns;
+	u64 total = div64_u64(NSEC_PER_SEC + d / 2, d);
+
+	return clamp_t(u64, total, v->active_sf, v->active_sf + VFTG_IDLE_MAX) - v->active_sf;
+}
+
+static void apple_h11p_vrr_write_idle(struct apple_h11p *h11p, unsigned int n)
+{
+	if (n != h11p->vrr.n_hw) {
+		writel(n, h11p->write + VFTG_IDLE_SUBFRAMES);
+		h11p->vrr.n_hw = n;
+	}
+}
+
+/* also called from an interrupt: no sleeping, the caller holds event_lock */
+static void apple_h11p_vrr_sf_arm(struct apple_h11p *h11p, bool on)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	if (on == v->sf_irq_on)
+		return;
+	if (on) {
+		v->sf_line_saved = readl(h11p->read + VFTG_SUBFRAME_LINE);
+		v->sf_mask_saved = readl(h11p->read + VFTG_SUBFRAME_MASK);
+		writel(v->sf_line, h11p->write + VFTG_SUBFRAME_LINE);
+		writel(0xff0000, h11p->write + VFTG_SUBFRAME_MASK);
+		writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+		writel(readl(h11p->read + VFTG_IRQ_ENABLE) | VFTG_SUBFRAME_IRQ,
+		       h11p->write + VFTG_IRQ_ENABLE);
+		WRITE_ONCE(v->sf_irq_on, true);
+		if (v->sf_irq >= 0)
+			enable_irq(v->sf_irq);
+	} else {
+		if (v->sf_irq >= 0)
+			disable_irq_nosync(v->sf_irq);
+		WRITE_ONCE(v->sf_irq_on, false);
+		writel(readl(h11p->read + VFTG_IRQ_ENABLE) & ~VFTG_SUBFRAME_IRQ,
+		       h11p->write + VFTG_IRQ_ENABLE);
+		writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+		writel(v->sf_line_saved, h11p->write + VFTG_SUBFRAME_LINE);
+		writel(v->sf_mask_saved, h11p->write + VFTG_SUBFRAME_MASK);
+	}
+}
+
+/* take the module parameters over if any of them changed */
+static void apple_h11p_vrr_config(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned int strategy = min(READ_ONCE(vrr_strategy), 2U);
+	unsigned int latch = min(READ_ONCE(vrr_latch), 1U);
+	unsigned int min_hz = clamp(READ_ONCE(vrr_min_hz), v->dt_min_hz, v->dt_max_hz);
+	unsigned int max_hz = clamp(READ_ONCE(vrr_max_hz), min_hz, v->dt_max_hz);
+	unsigned int phase_us = min(READ_ONCE(vrr_phase_us), 20000U);
+	unsigned int lead_us = min(READ_ONCE(vrr_lead_us), 100000U);
+	unsigned int guard_us = min(READ_ONCE(vrr_guard_us), 100000U);
+	unsigned int charge_limit = min(READ_ONCE(vrr_charge_limit), 1000U);
+	bool want_sf_irq = READ_ONCE(vrr_sf_irq);
+
+	if (v->configured && strategy == v->strategy && latch == v->latch &&
+	    min_hz == v->min_hz && max_hz == v->max_hz && phase_us == v->phase_us &&
+	    lead_us == v->lead_us && guard_us == v->guard_us &&
+	    charge_limit == v->charge_limit && want_sf_irq == v->want_sf_irq)
+		return;
+
+	v->configured = true;
+	v->strategy = strategy;
+	v->latch = latch;
+	v->min_hz = min_hz;
+	v->max_hz = max_hz;
+	v->phase_us = phase_us;
+	v->lead_us = lead_us;
+	v->guard_us = guard_us;
+	v->charge_limit = charge_limit;
+	v->want_sf_irq = want_sf_irq;
+
+	v->n_min = apple_h11p_vrr_idle(v, max_hz);
+	v->n_max = apple_h11p_vrr_idle(v, min_hz);
+	if (v->n_min > v->n_max)
+		v->n_min = v->n_max;
+	v->phase_ns = phase_us * NSEC_PER_USEC;
+	/* both have to fit into a subframe with room to spare */
+	v->lead_ns = clamp_t(u32, lead_us * NSEC_PER_USEC, 100 * NSEC_PER_USEC, v->sf_ns / 2);
+	v->guard_ns = clamp_t(u32, guard_us * NSEC_PER_USEC, 50 * NSEC_PER_USEC, v->sf_ns / 4);
+	if (v->guard_ns >= v->lead_ns)
+		v->guard_ns = v->lead_ns / 2;
+	/*
+	 * The subframe interrupt comes lead_us before each boundary. The
+	 * firmware takes line 878 of 924 (0.21 ms before), which is too close
+	 * for the main processor's interrupt latency and the guard.
+	 */
+	v->sf_line = v->lines_per_sf -
+		     clamp_t(u32, DIV_ROUND_UP_ULL((u64)v->lead_ns * v->lines_per_sf, v->sf_ns),
+			     1, v->lines_per_sf - 1);
+	v->sf_lead_ns = div_u64((u64)(v->lines_per_sf - v->sf_line) * v->sf_ns,
+				v->lines_per_sf);
+	if (v->sf_irq_on)
+		writel(v->sf_line, h11p->write + VFTG_SUBFRAME_LINE);
+	v->decided = 0;
+	if (strategy != H11P_VRR_SUBFRAME)
+		hrtimer_try_to_cancel(&v->step_timer);
+	apple_h11p_vrr_sf_arm(h11p, strategy == H11P_VRR_SUBFRAME && want_sf_irq);
+}
+
+/* a flip goes to the hardware; the frame after the current one shows it */
+static void apple_h11p_vrr_flip(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	apple_h11p_write_flip(h11p, h11p->next_surface, h11p->next_stride,
+			      h11p->next_format);
+	h11p->flip_pending = false;
+	if (v->event && v->event_frame == U64_MAX)
+		v->event_frame = v->frame + 1;
+}
+
+/* a frame has started: DRM's vblank, then the event of the flip it shows */
+static void apple_h11p_vrr_frame_start(struct apple_h11p *h11p)
+{
+	struct drm_crtc *crtc = &h11p->pipe.crtc;
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned long flags;
+
+	drm_crtc_handle_vblank(crtc);
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	if (v->event && v->event_frame <= v->frame) {
+		drm_crtc_send_vblank_event(crtc, v->event);
+		v->event = NULL;
+		drm_crtc_vblank_put(crtc);
+	}
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+}
+
+static enum hrtimer_restart apple_h11p_vrr_vbl_timer(struct hrtimer *t)
+{
+	struct apple_h11p *h11p = container_of(t, struct apple_h11p, vrr.vbl_timer);
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned long flags;
+	bool start = false;
+
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	/*
+	 * Only once per frame interrupt, and not for a frame start that has
+	 * moved since the timer was set (it was set again then).
+	 */
+	if (v->active && v->irq_frame == v->frame &&
+	    !ktime_before(ktime_get(), ktime_sub_us(v->next_start, 100))) {
+		v->frame++;
+		v->st.frames++;
+		start = true;
+	}
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	if (start)
+		apple_h11p_vrr_frame_start(h11p);
+	return HRTIMER_NORESTART;
+}
+
+static void apple_h11p_vrr_arm_step(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	v->step_boundary = v->next_start;
+	hrtimer_start(&v->step_timer, ktime_sub_ns(v->next_start, v->lead_ns),
+		      HRTIMER_MODE_ABS);
+}
+
+/*
+ * Strategy 2, shortly before the boundary the current frame would end at:
+ * a waiting flip is written there (the frame ends and the next one shows
+ * it), otherwise the frame gets one more idle subframe. The count only ever
+ * grows within a frame, as with the firmware.
+ */
+static void apple_h11p_vrr_step(struct apple_h11p *h11p, ktime_t now, ktime_t boundary)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	if (!v->active || v->strategy != H11P_VRR_SUBFRAME || v->irq_frame != v->frame)
+		return;
+	if (abs(ktime_to_ns(ktime_sub(boundary, v->next_start))) > v->sf_ns / 2)
+		return;
+	if (v->decided == v->next_start)
+		return;
+	v->decided = v->next_start;
+	if (ktime_to_ns(ktime_sub(v->next_start, now)) < v->guard_ns) {
+		v->st.too_late++;
+		return;
+	}
+	if (h11p->flip_pending) {
+		apple_h11p_vrr_flip(h11p);
+		v->st.flips_step++;
+		return;
+	}
+	if (v->n_cur >= v->n_max || v->short_frame)
+		return;
+	v->n_cur++;
+	apple_h11p_vrr_write_idle(h11p, v->n_cur);
+	v->st.extends++;
+	v->next_start = ktime_add_ns(v->next_start, v->sf_ns);
+	hrtimer_start(&v->vbl_timer, v->next_start, HRTIMER_MODE_ABS);
+	/* also at the last boundary: a flip that arrives until then is still written */
+	apple_h11p_vrr_arm_step(h11p);
+}
+
+static enum hrtimer_restart apple_h11p_vrr_step_timer(struct hrtimer *t)
+{
+	struct apple_h11p *h11p = container_of(t, struct apple_h11p, vrr.step_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	apple_h11p_vrr_step(h11p, ktime_get(), h11p->vrr.step_boundary);
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * The subframe interrupt, wherever it arrives: on its own line from the
+ * device tree, or folded into the frame interrupt. It comes sf_line lines
+ * into every subframe, so the boundary is sf_lead_ns away.
+ */
+static bool apple_h11p_vrr_sf_event(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned long flags;
+	ktime_t now;
+
+	if (!READ_ONCE(v->sf_irq_on) ||
+	    !(readl(h11p->read + VFTG_IRQ_STATUS) & VFTG_SUBFRAME_IRQ))
+		return false;
+	writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+	now = ktime_get();
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	v->st.sf_events++;
+	if (v->sf_irq_on)
+		apple_h11p_vrr_step(h11p, now, ktime_add_ns(now, v->sf_lead_ns));
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	return true;
+}
+
+static irqreturn_t apple_h11p_sf_irq(int irq, void *data)
+{
+	return apple_h11p_vrr_sf_event(data) ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/*
+ * Strategy 1, a flip during the idle part: write it now and end the frame
+ * at the end of the subframe running now. Near a boundary the write might
+ * come after the hardware has decided, so then the frame ends one subframe
+ * later, or, at its programmed end, the frame interrupt takes the flip.
+ */
+static void apple_h11p_vrr_cut(struct apple_h11p *h11p, ktime_t now)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned int i, target;
+	ktime_t seg_end;
+
+	/*
+	 * Between a frame start and its interrupt the panel is being scanned
+	 * and the flip has to wait for the interrupt. Ask for no idle
+	 * subframe meanwhile, so that the next frame starts right at that
+	 * interrupt and shows the flip; the timing generator decides there.
+	 */
+	if (v->irq_frame != v->frame || !ktime_before(now, v->next_start)) {
+		ktime_t irq_due = ktime_add_ns(v->next_start, (u64)v->active_sf * v->sf_ns);
+
+		if (v->n_min || v->n_hw == v->n_min)
+			return;
+		if (ktime_to_ns(ktime_sub(irq_due, now)) < v->guard_ns ||
+		    ktime_to_ns(ktime_sub(irq_due, now)) > (s64)v->active_sf * v->sf_ns) {
+			v->st.cut_deferred++;
+			return;
+		}
+		apple_h11p_vrr_write_idle(h11p, v->n_min);
+		v->st.pre_cut++;
+		return;
+	}
+	if (v->strategy != H11P_VRR_CUT)
+		return;
+	if (ktime_before(now, v->idle_start))
+		i = 0;
+	else
+		i = div_u64(ktime_to_ns(ktime_sub(now, v->idle_start)), v->sf_ns) + 1;
+	if (i > v->n_cur)
+		return;
+	seg_end = ktime_add_ns(v->idle_start, (u64)i * v->sf_ns);
+	target = max(i, v->n_min);
+	if (ktime_to_ns(ktime_sub(seg_end, now)) < v->guard_ns) {
+		if (i >= v->n_cur) {
+			v->st.cut_deferred++;
+			return;
+		}
+		target = max(i + 1, v->n_min);
+	}
+	apple_h11p_vrr_flip(h11p);
+	v->st.flips_cut++;
+	if (target < v->n_cur) {
+		apple_h11p_vrr_write_idle(h11p, target);
+		v->n_cur = target;
+		v->next_start = ktime_add_ns(v->idle_start, (u64)target * v->sf_ns);
+		hrtimer_start(&v->vbl_timer, v->next_start, HRTIMER_MODE_ABS);
+	}
+}
+
+/*
+ * Strategy 0: the idle subframes for a boundary whose idle part begins at
+ * @idle_start, so that the frame interrupt after it comes just after the
+ * next flip is expected; it is written there and shown a frame later. With
+ * nothing expected the frame is as long as allowed.
+ */
+#define H11P_VRR_MARGIN_NS	(100 * NSEC_PER_USEC)
+
+static unsigned int apple_h11p_vrr_predict(struct apple_h11p *h11p, ktime_t now,
+					   ktime_t idle_start)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	ktime_t want;
+	s64 d;
+
+	if (!v->cadence_ns ||
+	    ktime_after(now, ktime_add_ns(v->flip_time, 2ULL * v->cadence_ns)))
+		return v->n_max;
+	want = ktime_add_ns(v->flip_time, (u64)v->cadence_ns + H11P_VRR_MARGIN_NS + v->phase_ns);
+	want = ktime_sub_ns(want, (u64)v->active_sf * v->sf_ns);
+	d = ktime_to_ns(ktime_sub(want, idle_start));
+	if (d <= 0)
+		return v->n_min;
+	return clamp_t(u64, DIV_ROUND_UP_ULL(d, v->sf_ns), v->n_min, v->n_max);
+}
+
+/* the time between flips, for the prediction above */
+static void apple_h11p_vrr_note_flip(struct apple_h11p_vrr *v, ktime_t now)
+{
+	s64 longest = 2LL * (v->active_sf + v->n_max) * v->sf_ns;
+	s64 d = ktime_to_ns(ktime_sub(now, v->flip_time));
+
+	if (v->flip_time && d > 0 && d < longest)
+		v->cadence_ns = v->cadence_ns ? (3LL * v->cadence_ns + d) / 4 : d;
+	else
+		v->cadence_ns = 0;
+	v->flip_time = now;
+}
+
+static void apple_h11p_vrr_account(struct apple_h11p *h11p, ktime_t now)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned int sf;
+	s64 d;
+
+	v->st.irqs++;
+	if (!v->irq_time)
+		return;
+	d = ktime_to_ns(ktime_sub(now, v->irq_time));
+	if (d <= 0)
+		return;
+	sf = DIV_ROUND_CLOSEST_ULL(d, v->sf_ns);
+	v->st.hist[min(sf, 15U)]++;
+	v->st.last_us[v->st.last_pos++ % ARRAY_SIZE(v->st.last_us)] =
+		min_t(s64, div_s64(d, NSEC_PER_USEC), U32_MAX);
+	if (sf >= v->active_sf) {
+		/* the frame that ended had n_cur idle subframes, if writes act at once */
+		if (sf - v->active_sf == v->n_cur)
+			v->st.match_live++;
+		/* ... or what the interrupt before the last one wrote, if a frame later */
+		if (sf - v->active_sf == v->w2)
+			v->st.match_next++;
+		/* the frame that ended had the polarity before this interrupt */
+		if (sf <= v->active_sf + VFTG_IDLE_MAX + 1) {
+			v->charge += v->parity ? (int)sf : -(int)sf;
+			v->charge = clamp(v->charge, -4000, 4000);
+		}
+	}
+}
+
+/*
+ * Charge balance, a stand-in for the firmware's (whose coefficients are not
+ * known): an LCD inverts its polarity every frame, so frames of alternating
+ * length build up a DC offset. Once the frames of one polarity lead by
+ * charge_limit subframes, those frames get the shortest length until the
+ * balance has turned. A short frame only repeats the picture early.
+ */
+static unsigned int apple_h11p_vrr_charge(struct apple_h11p_vrr *v, bool parity,
+					  unsigned int n)
+{
+	int lead = parity ? v->charge : -v->charge;
+
+	if (!v->charge_limit || lead < (int)v->charge_limit || n <= v->n_min)
+		return n;
+	v->st.charge_forced++;
+	return v->n_min;
+}
+
+static void apple_h11p_vrr_start_locked(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	v->n_hw = readl(h11p->read + VFTG_IDLE_SUBFRAMES) & 0xffff;
+	v->n_cur = v->n_hw;
+	v->w1 = v->n_hw;
+	v->w2 = v->n_hw;
+	WRITE_ONCE(v->restore, false);
+	/* the first frame interrupt must not count as late */
+	v->frame = 1;
+	v->irq_frame = 0;
+	v->irq_time = 0;
+	v->decided = 0;
+	v->flip_time = 0;
+	v->cadence_ns = 0;
+	v->charge = 0;
+	v->parity = false;
+	v->short_frame = false;
+	v->pol_last = readl(h11p->read + VFTG_STATUS) & VFTG_STATUS_POLARITY;
+	v->configured = false;
+	apple_h11p_vrr_config(h11p);
+	/* a flip already waiting for the frame interrupt keeps its event */
+	if (h11p->held_event) {
+		v->event = h11p->held_event;
+		v->event_frame = h11p->flip_pending ? U64_MAX : v->frame + 1;
+		h11p->held_event = NULL;
+	}
+	WRITE_ONCE(v->active, true);
+}
+
+/* also called from the frame interrupt: no sleeping */
+static void apple_h11p_vrr_stop_locked(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+
+	WRITE_ONCE(v->active, false);
+	hrtimer_try_to_cancel(&v->vbl_timer);
+	hrtimer_try_to_cancel(&v->step_timer);
+	apple_h11p_vrr_sf_arm(h11p, false);
+	/* the fixed rate returns in the next frame interrupt, where the blank begins */
+	WRITE_ONCE(v->restore, v->n_hw != v->fixed_idle);
+	if (v->event) {
+		if (h11p->flip_pending && !h11p->held_event) {
+			/* the flip is not written yet: the frame interrupt does both */
+			h11p->held_event = v->event;
+			h11p->held_count = 1;
+		} else {
+			drm_crtc_send_vblank_event(&h11p->pipe.crtc, v->event);
+			drm_crtc_vblank_put(&h11p->pipe.crtc);
+		}
+		v->event = NULL;
+	}
+}
+
+/* process context, from the pipe callbacks */
+static void apple_h11p_vrr_set(struct apple_h11p *h11p, bool want)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned long flags;
+
+	want = want && v->usable && READ_ONCE(vrr);
+	if (want == READ_ONCE(v->active)) {
+		/*
+		 * The fixed rate is still to be restored (the chain was gated
+		 * before a frame interrupt came): keep the interrupt on for it.
+		 */
+		if (READ_ONCE(v->restore) && !h11p->gated)
+			apple_h11p_vblank_mask(h11p);
+		return;
+	}
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	if (want)
+		apple_h11p_vrr_start_locked(h11p);
+	else
+		apple_h11p_vrr_stop_locked(h11p);
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	if (!want) {
+		hrtimer_cancel(&v->vbl_timer);
+		hrtimer_cancel(&v->step_timer);
+	}
+	apple_h11p_vblank_mask(h11p);
+}
+
+/*
+ * A flip with VRR running. The frame interrupt or, with strategies 1 and 2,
+ * the idle part writes it; the event goes out when the frame showing it
+ * starts. Returns false if this should take the path without VRR.
+ */
+static bool apple_h11p_vrr_update(struct apple_h11p *h11p, struct drm_plane_state *state)
+{
+	struct drm_crtc *crtc = &h11p->pipe.crtc;
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	struct drm_pending_vblank_event *event;
+	u32 surface, stride, format;
+	unsigned long flags;
+	ktime_t now;
+
+	surface = lower_32_bits(drm_fb_dma_get_gem_addr(state->fb, state, 0));
+	stride = state->fb->pitches[0];
+	format = state->fb->format->format == DRM_FORMAT_XRGB2101010 ?
+		 GP_FORMAT_XRGB2101010 : GP_FORMAT_XRGB8888;
+
+	if (drm_crtc_vblank_get(crtc))
+		return false;
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	if (!v->active) {
+		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+		drm_crtc_vblank_put(crtc);
+		return false;
+	}
+	now = ktime_get();
+	h11p->next_surface = surface;
+	h11p->next_stride = stride;
+	h11p->next_format = format;
+	h11p->flip_pending = surface != h11p->live_surface ||
+			     stride != h11p->live_stride ||
+			     format != h11p->live_format;
+	if (h11p->flip_pending)
+		apple_h11p_vrr_note_flip(v, now);
+	/* the commit helpers wait for the last event, so there is none; be safe */
+	if (v->event) {
+		drm_crtc_send_vblank_event(crtc, v->event);
+		drm_crtc_vblank_put(crtc);
+	}
+	event = crtc->state->event;
+	crtc->state->event = NULL;
+	v->event = event;
+	v->event_frame = h11p->flip_pending ? U64_MAX : v->frame + 1;
+	if (h11p->flip_pending && v->strategy != H11P_VRR_FRAME)
+		apple_h11p_vrr_cut(h11p, now);
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+	/* the reference stays with the event until it is sent */
+	if (!event)
+		drm_crtc_vblank_put(crtc);
+	return true;
+}
+
+/*
+ * The frame interrupt with VRR running: the visible lines of the current
+ * frame are done. Write a waiting flip and set how long this frame (or,
+ * with vrr_latch 1, the next) lasts. Returns false if VRR has stopped and the
+ * interrupt takes the usual path.
+ */
+static bool apple_h11p_vrr_irq(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	ktime_t now = ktime_get();
+	bool late, started, wrote = false;
+	unsigned long flags;
+	unsigned int n;
+	u32 pol;
+
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	if (!v->active) {
+		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+		return false;
+	}
+	if (!READ_ONCE(vrr)) {
+		apple_h11p_vrr_stop_locked(h11p);
+		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+		apple_h11p_vblank_mask(h11p);
+		return false;
+	}
+	apple_h11p_vrr_config(h11p);
+	apple_h11p_vrr_account(h11p, now);
+	v->parity = !v->parity;
+	pol = readl(h11p->read + VFTG_STATUS) & VFTG_STATUS_POLARITY;
+	if (pol != v->pol_last)
+		v->st.pol_flips++;
+	v->pol_last = pol;
+
+	/*
+	 * Measured on J417: the interrupt comes where the active subframes
+	 * end, and the timing generator has just compared the idle count for
+	 * that boundary. With 0 there the next frame has started now (and
+	 * shows a flip written here, as without VRR), and what is written now
+	 * is for the end of that frame. Otherwise the first idle subframe has
+	 * begun and the count written now applies from the second on, at once.
+	 */
+	started = v->n_hw == 0;
+
+	/* a second interrupt without a frame start: the timer missed it */
+	late = v->irq_frame == v->frame;
+	if (late) {
+		v->frame++;
+		v->st.frames++;
+		v->st.late++;
+		hrtimer_try_to_cancel(&v->vbl_timer);
+	}
+	v->irq_frame = v->frame;
+	v->irq_time = now;
+	v->idle_start = ktime_add_ns(now, v->phase_ns);
+	v->decided = 0;
+	hrtimer_try_to_cancel(&v->step_timer);
+
+	if (h11p->flip_pending) {
+		apple_h11p_vrr_flip(h11p);
+		v->st.flips_irq++;
+		wrote = true;
+	}
+
+	switch (v->strategy) {
+	case H11P_VRR_FRAME:
+		/* a count of 0 here means: one idle subframe now, the next frame starts at its interrupt */
+		if (started || v->latch)
+			n = apple_h11p_vrr_predict(h11p, now, ktime_add_ns(v->idle_start,
+						   (u64)v->active_sf * v->sf_ns));
+		else
+			n = wrote ? v->n_min : apple_h11p_vrr_predict(h11p, now, v->idle_start);
+		n = apple_h11p_vrr_charge(v, started ? !v->parity : v->parity, n);
+		break;
+	case H11P_VRR_CUT:
+		/*
+		 * The longest frame; a flip cuts it (apple_h11p_vrr_cut). Never
+		 * 0 from here: that would start a frame nobody asked for at
+		 * the next interrupt.
+		 */
+		n = apple_h11p_vrr_charge(v, started ? !v->parity : v->parity,
+					  wrote && !started ? v->n_min : v->n_max);
+		n = min(max(n, 1U), v->n_max);
+		break;
+	default:
+		if (wrote && !started)
+			n = v->n_min;
+		else
+			n = min(v->n_min + 1, v->n_max);
+		v->short_frame = apple_h11p_vrr_charge(v, started ? !v->parity : v->parity,
+						       v->n_max) != v->n_max;
+		if (v->short_frame)
+			n = v->n_min;
+		n = min(max(n, 1U), v->n_max);
+		break;
+	}
+	apple_h11p_vrr_write_idle(h11p, n);
+	v->w2 = v->w1;
+	v->w1 = n;
+	if (started) {
+		/* the frame that shows what was written here is running */
+		v->n_cur = 0;
+		v->next_start = v->idle_start;
+		v->frame++;
+		v->st.frames++;
+	} else {
+		v->n_cur = max(n, 1U);
+		v->next_start = ktime_add_ns(v->idle_start, (u64)v->n_cur * v->sf_ns);
+		hrtimer_start(&v->vbl_timer, v->next_start, HRTIMER_MODE_ABS);
+		if (v->strategy == H11P_VRR_SUBFRAME && !wrote)
+			apple_h11p_vrr_arm_step(h11p);
+	}
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+
+	if (late)
+		apple_h11p_vrr_frame_start(h11p);
+	if (started)
+		apple_h11p_vrr_frame_start(h11p);
+	return true;
 }
 
 static irqreturn_t apple_h11p_irq(int irq, void *data)
 {
 	struct apple_h11p *h11p = data;
+	bool sf = apple_h11p_vrr_sf_event(h11p);
 	/* bit 0 is not an event: iOS never clears it */
 	u32 status = readl(h11p->read + IRQ_STATUS) & ~1;
 
 	if (!status)
-		return IRQ_NONE;
+		return sf ? IRQ_HANDLED : IRQ_NONE;
 	writel(status, h11p->write + IRQ_STATUS);
 	if (status & IRQ_VBLANK) {
 		struct drm_crtc *crtc = &h11p->pipe.crtc;
+		bool restored = false;
 		unsigned long flags;
+
+		if (READ_ONCE(h11p->vrr.active) && apple_h11p_vrr_irq(h11p))
+			return IRQ_HANDLED;
 
 		drm_crtc_handle_vblank(crtc);
 		spin_lock_irqsave(&h11p->drm.event_lock, flags);
+		/* back from VRR: the fixed rate, now that the blank has begun */
+		if (h11p->vrr.restore && !h11p->vrr.active) {
+			writel(h11p->vrr.fixed_idle, h11p->write + VFTG_IDLE_SUBFRAMES);
+			h11p->vrr.n_hw = h11p->vrr.fixed_idle;
+			WRITE_ONCE(h11p->vrr.restore, false);
+			restored = true;
+		}
 		if (h11p->flip_pending) {
 			apple_h11p_write_flip(h11p, h11p->next_surface,
 					      h11p->next_stride,
@@ -396,6 +1297,8 @@ static irqreturn_t apple_h11p_irq(int irq, void *data)
 			drm_crtc_vblank_put(crtc);
 		}
 		spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+		if (restored)
+			apple_h11p_vblank_mask(h11p);
 	}
 	return IRQ_HANDLED;
 }
@@ -979,6 +1882,7 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 	backlight_enable(h11p->backlight);
 	drm_crtc_vblank_on(&pipe->crtc);
 	apple_h11p_send_event(pipe);
+	apple_h11p_vrr_set(h11p, crtc_state->vrr_enabled);
 }
 
 /*
@@ -989,6 +1893,8 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 
+	/* a VRR event whose flip is not written yet becomes held_event, sent below */
+	apple_h11p_vrr_set(h11p, false);
 	spin_lock_irq(&h11p->drm.event_lock);
 	h11p->flip_pending = false;
 	if (h11p->held_event) {
@@ -1026,6 +1932,12 @@ static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
 		apple_h11p_send_event(pipe);
 		return;
 	}
+
+	/* VRR follows the CRTC's VRR_ENABLED, which commits it with a plane update */
+	apple_h11p_vrr_set(h11p, crtc->state->active && crtc->state->vrr_enabled);
+	if (READ_ONCE(h11p->vrr.active) && state && state->fb && crtc->state->active &&
+	    apple_h11p_vrr_update(h11p, state))
+		return;
 
 	/*
 	 * Hand the flip to the frame interrupt, which writes it and sends the
@@ -1146,6 +2058,264 @@ static int apple_h11p_dumb_create(struct drm_file *file_priv,
  */
 DEFINE_DRM_GEM_DMA_FOPS(apple_h11p_fops);
 
+#ifdef CONFIG_DEBUG_FS
+/* refresh rate in mHz of a frame with n idle subframes */
+static u32 apple_h11p_vrr_mhz(struct apple_h11p_vrr *v, unsigned int n)
+{
+	return div64_u64(1000ULL * NSEC_PER_SEC, (u64)(v->active_sf + n) * v->sf_ns);
+}
+
+static int apple_h11p_vrr_state_show(struct seq_file *m, void *unused)
+{
+	struct apple_h11p *h11p = m->private;
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	struct apple_h11p_vrr_stats st;
+	unsigned int strategy, latch, n_min, n_max, n_cur, n_hw, cadence, limit, i;
+	bool active, sf_on;
+	int charge;
+	u64 frame;
+
+	if (!v->usable) {
+		seq_puts(m, "not usable on this pipe (see the kernel log)\n");
+		return 0;
+	}
+	spin_lock_irq(&h11p->drm.event_lock);
+	active = v->active;
+	strategy = v->strategy;
+	latch = v->latch;
+	n_min = v->n_min;
+	n_max = v->n_max;
+	n_cur = v->n_cur;
+	n_hw = v->n_hw;
+	cadence = v->cadence_ns;
+	sf_on = v->sf_irq_on;
+	frame = v->frame;
+	charge = v->charge;
+	limit = v->charge_limit;
+	st = v->st;
+	spin_unlock_irq(&h11p->drm.event_lock);
+
+	seq_printf(m, "vrr %d (capable %d), active %d\n", READ_ONCE(vrr),
+		   v->usable && READ_ONCE(vrr), active);
+	seq_printf(m, "subframe %u ns, %u active, %u lines, subframe irq line %u (%s)\n",
+		   v->sf_ns, v->active_sf, v->lines_per_sf, v->sf_line,
+		   v->sf_irq >= 0 ? "own interrupt" : "no own interrupt");
+	seq_printf(m, "strategy %u, latch %u, idle %u..%u (%u..%u mHz), phase %u us, lead %u us, guard %u us, subframe irq %s\n",
+		   strategy, latch, n_min, n_max, apple_h11p_vrr_mhz(v, n_max),
+		   apple_h11p_vrr_mhz(v, n_min), v->phase_us, v->lead_us, v->guard_us,
+		   sf_on ? "armed" : "off");
+	seq_printf(m, "now: idle %u (%u mHz), register %u, flip cadence %u us, frame %llu\n",
+		   n_cur, apple_h11p_vrr_mhz(v, n_cur), n_hw, cadence / 1000, frame);
+	seq_printf(m, "irqs %llu frames %llu late %llu\n", st.irqs, st.frames, st.late);
+	seq_printf(m, "flips: irq %llu cut %llu step %llu, during scan %llu, cut deferred %llu, step too late %llu, extends %llu, subframe events %llu\n",
+		   st.flips_irq, st.flips_cut, st.flips_step, st.pre_cut, st.cut_deferred,
+		   st.too_late, st.extends, st.sf_events);
+	seq_printf(m, "interval matches: live %llu next %llu\n", st.match_live, st.match_next);
+	seq_printf(m, "charge %d subframes (limit %u), frames shortened %llu, polarity bit flips %llu\n",
+		   charge, limit, st.charge_forced, st.pol_flips);
+	seq_puts(m, "interval histogram (subframes: count):");
+	for (i = 0; i < ARRAY_SIZE(st.hist); i++)
+		if (st.hist[i])
+			seq_printf(m, " %u%s:%u", i,
+				   i == ARRAY_SIZE(st.hist) - 1 ? "+" : "", st.hist[i]);
+	seq_puts(m, "\nlast intervals (us):");
+	for (i = 0; i < ARRAY_SIZE(st.last_us); i++)
+		seq_printf(m, " %u", st.last_us[(st.last_pos + i) % ARRAY_SIZE(st.last_us)]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(apple_h11p_vrr_state);
+
+/*
+ * Register trace for the open questions, VRR off only. Write "<mode> [ms]
+ * [delay_us]": the frame interrupt is held off for up to 200 ms while the
+ * interrupt status, the idle count register, the timing generator's
+ * interrupt status and the pipe's frame counter are polled, and every change
+ * is recorded. Mode 1 also arms the subframe interrupt line meanwhile. Mode 2
+ * is the cut test: idle count 8, and delay_us after the second frame event 0
+ * is written; the time to the next frame event shows whether and where that
+ * cuts the frame. The compositor misses up to 200 ms of vblanks. Read the
+ * result back.
+ */
+static int apple_h11p_trace_run(struct apple_h11p *h11p, unsigned int mode,
+				unsigned int ms, unsigned int delay_us)
+{
+	struct drm_device *drm = &h11p->drm;
+	u32 irq, idle, vf, count, last_irq = ~0u, last_idle = ~0u, last_vf = ~0u, last_count = ~0u;
+	u32 saved_idle = 0, saved_line = 0, saved_mask = 0, saved_en = 0;
+	struct apple_h11p_trace *tr;
+	unsigned int len = 0, edges = 0;
+	ktime_t t0, now, cut_at = 0;
+	bool cut_done = false;
+	int ret = 0;
+
+	mutex_lock(&h11p->trace_lock);
+	if (!h11p->trace) {
+		h11p->trace = drmm_kcalloc(drm, H11P_TRACE_MAX, sizeof(*h11p->trace), GFP_KERNEL);
+		if (!h11p->trace) {
+			mutex_unlock(&h11p->trace_lock);
+			return -ENOMEM;
+		}
+	}
+	tr = h11p->trace;
+	/* no commit, so no gating and no flips, while this runs */
+	drm_modeset_lock_all(drm);
+	/* a nonblocking commit already queued would still run: let it finish first */
+	if (h11p->pipe.crtc.state && h11p->pipe.crtc.state->commit) {
+		ret = drm_crtc_commit_wait(h11p->pipe.crtc.state->commit);
+		if (ret)
+			goto out;
+	}
+	if (!h11p->vrr.lines_per_sf || h11p->gated || h11p->panel_is_off ||
+	    READ_ONCE(h11p->vrr.active) || READ_ONCE(h11p->vrr.restore) ||
+	    !h11p->pipe.crtc.state || !h11p->pipe.crtc.state->active) {
+		ret = -EBUSY;
+		goto out;
+	}
+	disable_irq(h11p->irq);
+	if (mode == 1) {
+		/* exactly as the firmware arms it */
+		saved_line = readl(h11p->read + VFTG_SUBFRAME_LINE);
+		saved_mask = readl(h11p->read + VFTG_SUBFRAME_MASK);
+		saved_en = readl(h11p->read + VFTG_IRQ_ENABLE);
+		writel(min_t(u32, VFTG_FW_SUBFRAME_LINE, h11p->vrr.lines_per_sf - 1),
+		       h11p->write + VFTG_SUBFRAME_LINE);
+		writel(0xff0000, h11p->write + VFTG_SUBFRAME_MASK);
+		writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+		writel(saved_en | VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_ENABLE);
+	}
+	if (mode == 2) {
+		saved_idle = readl(h11p->read + VFTG_IDLE_SUBFRAMES) & 0xffff;
+		writel(VFTG_IDLE_MAX, h11p->write + VFTG_IDLE_SUBFRAMES);
+	}
+	writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+	writel(IRQ_VBLANK | IRQ_FRAME_ALT, h11p->write + IRQ_STATUS);
+	t0 = ktime_get();
+	do {
+		now = ktime_get();
+		irq = readl(h11p->read + IRQ_STATUS);
+		idle = readl(h11p->read + VFTG_IDLE_SUBFRAMES);
+		vf = readl(h11p->read + VFTG_IRQ_STATUS);
+		count = readl(h11p->read + PIPE_FRAME_COUNT);
+		if ((irq != last_irq || idle != last_idle || vf != last_vf ||
+		     count != last_count) && len < H11P_TRACE_MAX)
+			tr[len++] = (struct apple_h11p_trace) {
+				.t_us = ktime_us_delta(now, t0),
+				.irq = irq, .idle = idle, .vftg = vf, .count = count,
+			};
+		last_irq = irq;
+		last_idle = idle;
+		last_vf = vf;
+		last_count = count;
+		/* clear the events, so that the next one shows as a change */
+		if (irq & (IRQ_VBLANK | IRQ_FRAME_ALT)) {
+			writel(irq & (IRQ_VBLANK | IRQ_FRAME_ALT), h11p->write + IRQ_STATUS);
+			if ((irq & IRQ_VBLANK) && ++edges == 2 && mode == 2)
+				cut_at = ktime_add_us(now, delay_us);
+		}
+		if (vf & VFTG_SUBFRAME_IRQ)
+			writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+		if (cut_at && !cut_done && !ktime_before(now, cut_at)) {
+			writel(0, h11p->write + VFTG_IDLE_SUBFRAMES);
+			cut_done = true;
+			if (len < H11P_TRACE_MAX)
+				tr[len++] = (struct apple_h11p_trace) {
+					.t_us = ktime_us_delta(ktime_get(), t0), .irq = ~0u,
+				};
+		}
+		cpu_relax();
+	} while (ktime_us_delta(now, t0) < ms * USEC_PER_MSEC);
+	if (mode == 2)
+		writel(saved_idle, h11p->write + VFTG_IDLE_SUBFRAMES);
+	if (mode == 1) {
+		writel(saved_en, h11p->write + VFTG_IRQ_ENABLE);
+		writel(saved_line, h11p->write + VFTG_SUBFRAME_LINE);
+		writel(saved_mask, h11p->write + VFTG_SUBFRAME_MASK);
+	}
+	writel(VFTG_SUBFRAME_IRQ, h11p->write + VFTG_IRQ_STATUS);
+	writel(IRQ_VBLANK | IRQ_FRAME_ALT, h11p->write + IRQ_STATUS);
+	enable_irq(h11p->irq);
+	h11p->trace_len = len;
+	h11p->trace_mode = mode;
+	h11p->trace_delay_us = delay_us;
+out:
+	drm_modeset_unlock_all(drm);
+	mutex_unlock(&h11p->trace_lock);
+	return ret;
+}
+
+static int apple_h11p_trace_show(struct seq_file *m, void *unused)
+{
+	struct apple_h11p *h11p = m->private;
+	struct apple_h11p_trace *tr;
+	u32 last_edge = 0;
+	unsigned int i;
+
+	mutex_lock(&h11p->trace_lock);
+	tr = h11p->trace;
+	seq_printf(m, "# mode %u, delay %u us, %u changes\n", h11p->trace_mode,
+		   h11p->trace_delay_us, tr ? h11p->trace_len : 0);
+	seq_puts(m, "# t_us irq_status idle_reg vftg_status frame_count [frame event: +us since the last]\n");
+	for (i = 0; tr && i < h11p->trace_len; i++) {
+		seq_printf(m, "%8u %08x %08x %08x %08x", tr[i].t_us, tr[i].irq, tr[i].idle,
+			   tr[i].vftg, tr[i].count);
+		if (tr[i].irq == ~0u) {
+			seq_puts(m, " cut written");
+		} else if (tr[i].irq & IRQ_VBLANK) {
+			if (last_edge)
+				seq_printf(m, " frame +%u", tr[i].t_us - last_edge);
+			last_edge = tr[i].t_us;
+		}
+		seq_putc(m, '\n');
+	}
+	mutex_unlock(&h11p->trace_lock);
+	return 0;
+}
+
+static int apple_h11p_trace_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, apple_h11p_trace_show, inode->i_private);
+}
+
+static ssize_t apple_h11p_trace_write(struct file *file, const char __user *ubuf,
+				      size_t len, loff_t *ppos)
+{
+	struct apple_h11p *h11p = ((struct seq_file *)file->private_data)->private;
+	unsigned int mode = 0, ms = 50, delay_us = 0;
+	char *buf;
+	int ret;
+
+	buf = memdup_user_nul(ubuf, min_t(size_t, len, 63));
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = sscanf(buf, "%u %u %u", &mode, &ms, &delay_us);
+	kfree(buf);
+	if (ret < 1 || mode > 2)
+		return -EINVAL;
+	ret = apple_h11p_trace_run(h11p, mode, clamp(ms, 1U, 200U), min(delay_us, 45000U));
+	return ret ?: len;
+}
+
+static const struct file_operations apple_h11p_trace_fops = {
+	.owner = THIS_MODULE,
+	.open = apple_h11p_trace_open,
+	.read = seq_read,
+	.write = apple_h11p_trace_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void apple_h11p_debugfs_init(struct drm_minor *minor)
+{
+	struct apple_h11p *h11p = to_h11p(minor->dev);
+
+	debugfs_create_file("vrr_state", 0444, minor->debugfs_root, h11p,
+			    &apple_h11p_vrr_state_fops);
+	debugfs_create_file("vrr_trace", 0600, minor->debugfs_root, h11p,
+			    &apple_h11p_trace_fops);
+}
+#endif
+
 static const struct drm_driver apple_h11p_driver = {
 	.fops = &apple_h11p_fops,
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
@@ -1153,6 +2323,9 @@ static const struct drm_driver apple_h11p_driver = {
 	.desc = "Apple H11P display pipe",
 	.major = 0,
 	.minor = 1,
+#ifdef CONFIG_DEBUG_FS
+	.debugfs_init = apple_h11p_debugfs_init,
+#endif
 	DRM_FBDEV_DMA_DRIVER_OPS,
 	DRM_GEM_DMA_DRIVER_OPS_VMAP_WITH_DUMB_CREATE(apple_h11p_dumb_create),
 };
@@ -1283,6 +2456,82 @@ static int apple_h11p_read_surface_hi(struct apple_h11p *h11p)
 	return 0;
 }
 
+/*
+ * What VRR needs from the timing generator, read after the fixed idle count
+ * is in place and the rate is measured. Anything unexpected leaves VRR off.
+ * Optional device tree properties: apple,subframe-duration-nclks (24 MHz
+ * ticks, ADT subframe-duration-nclks, default 100040), apple,vrr-range
+ * (lowest and highest rate, default 24 120) and an interrupt named
+ * "subframe".
+ */
+static void apple_h11p_vrr_init(struct apple_h11p *h11p, struct platform_device *pdev)
+{
+	struct device_node *np = pdev->dev.of_node;
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	u32 nclks = 100040, range[2] = { 24, 120 };
+	u64 expect;
+	int irq, ret;
+
+	hrtimer_setup(&v->vbl_timer, apple_h11p_vrr_vbl_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	hrtimer_setup(&v->step_timer, apple_h11p_vrr_step_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	v->sf_irq = -ENXIO;
+	of_property_read_u32(np, "apple,subframe-duration-nclks", &nclks);
+	of_property_read_u32_array(np, "apple,vrr-range", range, 2);
+	v->dt_min_hz = clamp(range[0], 1U, 240U);
+	v->dt_max_hz = clamp(range[1], v->dt_min_hz, 240U);
+	v->sf_ns = div_u64((u64)nclks * NSEC_PER_USEC, 24);
+	v->active_sf = (readl(h11p->read + VFTG_ACTIVE_SF) >> 8) & 0xff;
+	v->lines_per_sf = readl(h11p->read + VFTG_LINES_PER_SF) & 0xffff;
+	v->fixed_idle = readl(h11p->read + VFTG_IDLE_SUBFRAMES) & 0xffff;
+	v->n_hw = v->fixed_idle;
+
+	if (!v->active_sf || v->active_sf > 4 || v->fixed_idle > VFTG_IDLE_MAX ||
+	    v->sf_ns < 1000000 || v->sf_ns > 20000000 || v->lines_per_sf < 2) {
+		dev_info(&pdev->dev, "no VRR: %u active, %u idle, %u lines, %u ns per subframe\n",
+			 v->active_sf, v->fixed_idle, v->lines_per_sf, v->sf_ns);
+		return;
+	}
+	/* the measured rate has to be the one this timing gives */
+	expect = div64_u64(NSEC_PER_SEC + (u64)(v->active_sf + v->fixed_idle) * v->sf_ns / 2,
+			   (u64)(v->active_sf + v->fixed_idle) * v->sf_ns);
+	if (abs((int)h11p->refresh - (int)expect) > 2) {
+		dev_info(&pdev->dev, "no VRR: %u Hz measured, %llu Hz expected\n",
+			 h11p->refresh, expect);
+		return;
+	}
+	irq = platform_get_irq_byname_optional(pdev, "subframe");
+	if (irq > 0) {
+		ret = devm_request_irq(&pdev->dev, irq, apple_h11p_sf_irq, IRQF_NO_AUTOEN,
+				       "apple-h11p-subframe", h11p);
+		if (ret)
+			dev_warn(&pdev->dev, "subframe interrupt %d: %d\n", irq, ret);
+		else
+			v->sf_irq = irq;
+	}
+	v->usable = true;
+}
+
+/*
+ * Leaving for good (remove, shutdown): the fixed idle count goes back now,
+ * there may be no frame interrupt left to do it. Whoever takes the display
+ * over next expects the rate the firmware set.
+ */
+static void apple_h11p_vrr_restore_now(struct apple_h11p *h11p)
+{
+	struct apple_h11p_vrr *v = &h11p->vrr;
+	unsigned long flags;
+
+	spin_lock_irqsave(&h11p->drm.event_lock, flags);
+	if (v->usable && !v->active && v->n_hw != v->fixed_idle) {
+		writel(v->fixed_idle, h11p->write + VFTG_IDLE_SUBFRAMES);
+		v->n_hw = v->fixed_idle;
+	}
+	WRITE_ONCE(v->restore, false);
+	spin_unlock_irqrestore(&h11p->drm.event_lock, flags);
+}
+
 static const struct dev_pm_domain_attach_data apple_h11p_pd_data = {
 	.pd_flags = PD_FLAG_DEV_LINK_ON,
 };
@@ -1409,6 +2658,11 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	}
 	h11p->refresh = apple_h11p_measure_refresh(h11p);
 	apple_h11p_read_mode(h11p);
+	spin_lock_init(&h11p->mask_lock);
+	ret = drmm_mutex_init(drm, &h11p->trace_lock);
+	if (ret)
+		return ret;
+	apple_h11p_vrr_init(h11p, pdev);
 	if (!of_property_read_bool(pdev->dev.of_node, "apple,no-color-boost"))
 		apple_h11p_boost_color(h11p);
 	drm_info(drm, "%ux%u@%u, surface high bits 0x%x\n", h11p->mode.hdisplay,
@@ -1432,6 +2686,11 @@ static int apple_h11p_probe(struct platform_device *pdev)
 					       DRM_MODE_CONNECTOR_eDP);
 	if (ret)
 		return ret;
+
+	ret = drm_connector_attach_vrr_capable_property(&h11p->connector);
+	if (ret)
+		return ret;
+	drm_connector_set_vrr_capable_property(&h11p->connector, h11p->vrr.usable && vrr);
 
 	/*
 	 * The 10 bit word iBoot leaves is not plain XRGB2101010 on the iPad:
@@ -1514,7 +2773,11 @@ static void apple_h11p_remove(struct platform_device *pdev)
 
 	drm_dev_unplug(&h11p->drm);
 	drm_atomic_helper_shutdown(&h11p->drm);
+	/* disabling the pipe stopped VRR; no timer may outlive the device */
+	hrtimer_cancel(&h11p->vrr.vbl_timer);
+	hrtimer_cancel(&h11p->vrr.step_timer);
 	apple_h11p_restore_chain(h11p);
+	apple_h11p_vrr_restore_now(h11p);
 	/*
 	 * The plane may have been left fetching for the panel power path; the
 	 * buffers go away with the device, so stop it as a disable without
@@ -1530,8 +2793,11 @@ static void apple_h11p_shutdown(struct platform_device *pdev)
 	struct apple_h11p *h11p = platform_get_drvdata(pdev);
 
 	/* hand over a chain that is clocked, with the panel powered */
-	if (h11p)
+	if (h11p) {
+		apple_h11p_vrr_set(h11p, false);
 		apple_h11p_restore_chain(h11p);
+		apple_h11p_vrr_restore_now(h11p);
+	}
 }
 
 static int apple_h11p_suspend(struct device *dev)
