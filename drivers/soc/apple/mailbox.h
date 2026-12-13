@@ -30,6 +30,7 @@ struct apple_mbox {
 	spinlock_t tx_lock;
 
 	struct completion tx_empty;
+	bool tx_irq_on;
 
 	/** Receive callback for incoming messages */
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);

@@ -132,13 +132,23 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		 * only get the interrupt once the FIFO has been cleared again.
 		 * If the FIFO is already empty before the ack it will fire again
 		 * immediately after the ack.
+		 *
+		 * Several senders can wait here at once: only the first one
+		 * arms the interrupt and resets the completion, the interrupt
+		 * wakes all of them. Otherwise a second sender re-armed an
+		 * armed interrupt (unbalanced enable) and could reset the
+		 * completion after it had fired, so that both timed out and
+		 * their messages were lost.
 		 */
-		if (mbox->hw->has_irq_controls) {
-			writel_relaxed(mbox->hw->irq_bit_send_empty,
-				       mbox->regs + mbox->hw->irq_ack);
+		if (!mbox->tx_irq_on) {
+			if (mbox->hw->has_irq_controls) {
+				writel_relaxed(mbox->hw->irq_bit_send_empty,
+					       mbox->regs + mbox->hw->irq_ack);
+			}
+			reinit_completion(&mbox->tx_empty);
+			mbox->tx_irq_on = true;
+			enable_irq(mbox->irq_send_empty);
 		}
-		enable_irq(mbox->irq_send_empty);
-		reinit_completion(&mbox->tx_empty);
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
 		t = wait_for_completion_interruptible_timeout(
@@ -175,8 +185,11 @@ static irqreturn_t apple_mbox_send_empty_irq(int irq, void *data)
 	 * it at the main controller again.
 	 */
 	spin_lock(&mbox->tx_lock);
-	disable_irq_nosync(mbox->irq_send_empty);
-	complete(&mbox->tx_empty);
+	if (mbox->tx_irq_on) {
+		disable_irq_nosync(mbox->irq_send_empty);
+		mbox->tx_irq_on = false;
+	}
+	complete_all(&mbox->tx_empty);
 	spin_unlock(&mbox->tx_lock);
 
 	return IRQ_HANDLED;
