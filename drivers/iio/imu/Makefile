@@ -13,6 +13,7 @@ obj-$(CONFIG_ADIS16550) += adis16550.o
 adis_lib-y += adis.o
 adis_lib-$(CONFIG_IIO_ADIS_LIB_BUFFER) += adis_trigger.o
 adis_lib-$(CONFIG_IIO_ADIS_LIB_BUFFER) += adis_buffer.o
+obj-$(CONFIG_APPLE_AOP_IMU) += apple-aop-imu.o
 obj-$(CONFIG_IIO_ADIS_LIB) += adis_lib.o
 
 obj-$(CONFIG_BMI282) += bmi282.o
