@@ -22,9 +22,8 @@
  *    panics in dev_prng. iOS fills more keys from the ADT; the ones that
  *    matter are set below.
  *
- * Nothing talks to the firmware's application endpoints yet. While it runs
- * it drives the AOP I2C and SPI masters itself, so the Linux drivers on
- * those buses must be off. A running AOP cannot be
+ * While the firmware runs it drives the AOP I2C and SPI masters itself, so
+ * the Linux drivers on those buses must be off. A running AOP cannot be
  * stopped and loaded again: the driver leaves a warm AOP alone, cannot be
  * unbound and, built as a module, cannot be unloaded.
  */
@@ -42,6 +41,8 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "aop.h"
+
 #define AOP_CPU_CONTROL	0x44
 #define AOP_CPU_RUN	BIT(4)
 
@@ -54,6 +55,13 @@
 #define AOP_IOVA_MAP	SZ_16K	/* dart-aop page size */
 #define AOP_IOVA_LIMIT	SZ_1G	/* all of the above; reserved in the DT */
 
+#define AOP_AP_PWR_ON	0x20
+#define AOP_AP_PWR_IDLE	0x201
+
+static unsigned int sleep_mode = 2;
+module_param(sleep_mode, uint, 0644);
+MODULE_PARM_DESC(sleep_mode,
+		 "on system sleep: 0 nothing, 1 stop endpoints, 2 also tell the AOP the AP is idle (drops its DRAM request)");
 
 struct aop_variant {
 	const char *fw_name;
@@ -330,8 +338,24 @@ out:
 	return ret;
 }
 
-/* no app endpoint is spoken to yet; RTKit logs crashes itself */
-static const struct apple_rtkit_ops aop_rtkit_ops = {};
+static void aop_crashed(void *cookie, const void *crashlog, size_t crashlog_size)
+{
+	struct apple_aop *aop = cookie;
+
+	dev_err(aop->dev,
+		"firmware crashed; it cannot be restarted, reboot to get the AOP back\n");
+	aop_epic_crashed(aop);
+}
+
+static void aop_recv_message(void *cookie, u8 endpoint, u64 message)
+{
+	aop_epic_recv(cookie, endpoint, message);
+}
+
+static const struct apple_rtkit_ops aop_rtkit_ops = {
+	.crashed = aop_crashed,
+	.recv_message = aop_recv_message,
+};
 
 static int aop_probe(struct platform_device *pdev)
 {
@@ -340,9 +364,15 @@ static int aop_probe(struct platform_device *pdev)
 	const char *fw_name = var->fw_name;
 	const struct firmware *fw;
 	void __iomem *asc, *sram;
-	struct apple_rtkit *rtk;
+	struct apple_aop *aop;
 	struct resource *res;
 	int ret;
+
+	aop = devm_kzalloc(dev, sizeof(*aop), GFP_KERNEL);
+	if (!aop)
+		return -ENOMEM;
+	aop->dev = dev;
+	platform_set_drvdata(pdev, aop);
 
 	asc = devm_platform_ioremap_resource_byname(pdev, "asc");
 	if (IS_ERR(asc))
@@ -364,10 +394,14 @@ static int aop_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = aop_epic_init(aop);
+	if (ret)
+		return ret;
+
 	/* first what may defer (the mailbox): the load below is done once */
-	rtk = devm_apple_rtkit_init(dev, NULL, NULL, 0, &aop_rtkit_ops);
-	if (IS_ERR(rtk))
-		return dev_err_probe(dev, PTR_ERR(rtk), "AOP not started: rtkit init\n");
+	aop->rtk = devm_apple_rtkit_init(dev, aop, NULL, 0, &aop_rtkit_ops);
+	if (IS_ERR(aop->rtk))
+		return dev_err_probe(dev, PTR_ERR(aop->rtk), "AOP not started: rtkit init\n");
 
 	of_property_read_string(dev->of_node, "firmware-name", &fw_name);
 	ret = request_firmware(&fw, fw_name, dev);
@@ -380,7 +414,7 @@ static int aop_probe(struct platform_device *pdev)
 
 	writel(readl(asc + AOP_CPU_CONTROL) | AOP_CPU_RUN, asc + AOP_CPU_CONTROL);
 	/* not apple_rtkit_wake(): an IOP power message during boot is a panic */
-	ret = apple_rtkit_boot(rtk);
+	ret = apple_rtkit_boot(aop->rtk);
 	if (ret) {
 		/*
 		 * Keep the device (and RTKit with its buffers) bound: the AOP
@@ -388,11 +422,44 @@ static int aop_probe(struct platform_device *pdev)
 		 */
 		dev_err(dev, "AOP firmware did not boot (%d); it cannot be retried, reboot\n",
 			ret);
+		aop->crashed = true;
 		return 0;
 	}
 	dev_info(dev, "firmware %s booted\n", fw_name);
+
+	return aop_epic_start(aop);
+}
+
+static int aop_suspend(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int ret;
+
+	if (!sleep_mode || aop->crashed)
+		return 0;
+	ret = aop_epic_suspend(aop);
+	if (ret || sleep_mode < 2)
+		return 0;	/* never block system sleep for the AOP */
+	ret = apple_rtkit_set_ap_power(aop->rtk, AOP_AP_PWR_IDLE);
+	if (ret)
+		dev_warn(dev, "AP idle not acknowledged: %d\n", ret);
 	return 0;
 }
+
+static int aop_resume(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int ret;
+
+	if (!sleep_mode || aop->crashed)
+		return 0;
+	ret = apple_rtkit_set_ap_power(aop->rtk, AOP_AP_PWR_ON);
+	if (ret)
+		dev_warn(dev, "AP on not acknowledged: %d\n", ret);
+	return aop_epic_resume(aop);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(aop_pm_ops, aop_suspend, aop_resume);
 
 static const struct of_device_id aop_of_match[] = {
 	{ .compatible = "apple,t8027-aop", .data = &aop_t8027 },
@@ -407,6 +474,7 @@ static struct platform_driver aop_driver = {
 		.of_match_table = aop_of_match,
 		.suppress_bind_attrs = true,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.pm = pm_sleep_ptr(&aop_pm_ops),
 	},
 	.probe = aop_probe,
 };

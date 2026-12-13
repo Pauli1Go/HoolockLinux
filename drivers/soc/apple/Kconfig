@@ -27,11 +27,17 @@ config APPLE_PMGR_MISC
 	  Say 'y' here if you have a Pro/Max/Ultra Apple SoC.
 
 config APPLE_AOP_T8020
-	tristate "Apple T8020 AOP loader"
+	tristate "Apple T8020/T8027 always-on processor (AOP)"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on APPLE_RTKIT && IOMMU_API
 	help
-	  Loads and boots the firmware of the always-on processor on the A12.
+	  Loads and boots the firmware of the always-on processor on the A12
+	  and A12Z and talks to its services (sensors, audio) over AFK/EPIC.
+	  The sensor and audio drivers on top of it are separate options.
+
+	  Only a device tree that enables the AOP node uses it; the AOP's
+	  I2C and SPI buses must then be off in Linux. A running AOP cannot
+	  be stopped: the driver cannot be unbound or unloaded.
 
 config APPLE_RTKIT
 	tristate "Apple RTKit co-processor IPC protocol"

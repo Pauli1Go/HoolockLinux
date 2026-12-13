@@ -3,7 +3,8 @@
 obj-$(CONFIG_APPLE_MAILBOX) += apple-mailbox.o
 apple-mailbox-y = mailbox.o
 
-obj-$(CONFIG_APPLE_AOP_T8020)	+= aop-t8020.o
+obj-$(CONFIG_APPLE_AOP_T8020)	+= apple-aop.o
+apple-aop-y := aop-t8020.o aop-epic.o
 
 obj-$(CONFIG_APPLE_PMGR_MISC)	+= apple-pmgr-misc.o
 
