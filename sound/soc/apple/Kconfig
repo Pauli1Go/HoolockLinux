@@ -9,4 +9,13 @@ config SND_SOC_APPLE_MCA
 	  This option enables an ASoC platform driver for MCA peripherals found
 	  on Apple Silicon SoCs.
 
+config SND_SOC_APPLE_AOP_MIC
+	tristate "Apple AOP microphones"
+	depends on APPLE_AOP_T8020 && DMADEVICES
+	select SND_DMAENGINE_PCM
+	help
+	  Capture driver for the PDM microphones of the 2020 iPad Pro
+	  behind the always-on processor (AOP), through the AOP audio
+	  firmware and SIO DMA: five channels of float at 48 kHz.
+
 endmenu
