@@ -72,22 +72,25 @@ MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
  * synchronously; the message counts as taken only after that, and only then
  * the job is kicked.
  *
- * The firmware also gates the GPU between frames when its utilization
- * controller's demand is below pstate 1: at the end of a frame it drops to
- * pstate 0 and arms a timer for the next one. With the power limit's
- * override set (hwdata A +0x6d8, see agx_write_pstate()) the demand never
- * gets there. Arming that gating preempts a TA job that is still running,
- * and the restore of the job read address 0 of the client's context and
- * wedged the GPU; RegionC +0x1c also keeps TA jobs from being preempted (see
- * agx_build()). 6 (about 100 ms) is the
- * default; 0 keeps the GPU on from the next job. The delay is latched at
- * boot, so a runtime write only switches the mechanism on or off.
+ * The firmware also gates the GPU between frames when its demand is below
+ * pstate 1: at the end of a frame it drops to pstate 0 and arms a timer for
+ * the next one. The demand is capped by the power limits; with the power
+ * limit's override set (hwdata A +0x6d8, see agx_write_pstate()) the cap
+ * stays at the top pstate after a power-off. Arming that gating preempts a
+ * TA job that is still running, and the restore of the job read address 0 of
+ * the client's context and wedged the GPU; RegionC +0x1c keeps TA jobs from
+ * being preempted at all (see agx_build()).
+ *
+ * 6 (about 100 ms) is the default; 0 keeps the GPU on from the next job. The
+ * delay is latched at boot, so a runtime write only switches the mechanism
+ * on or off.
  */
 static unsigned int idle_off = 6;
 static unsigned int idle_hold_ms = 100;
 module_param(idle_hold_ms, uint, 0444);
 MODULE_PARM_DESC(idle_hold_ms, "Idle time before the firmware may power the GPU down");
 static bool idle_on;			/* the firmware's switch, under q_lock */
+static bool idle_susp;			/* system sleep: no idle message, under q_lock */
 static unsigned int idle_cycles, idle_slow;
 module_param(idle_cycles, uint, 0444);
 MODULE_PARM_DESC(idle_cycles, "statistics: GPU power-ups after an idle power-down");
@@ -100,7 +103,12 @@ static DECLARE_DELAYED_WORK(idle_off_dwork, agx_idle_off_work);
 static int idle_off_set(const char *val, const struct kernel_param *kp)
 {
 	/* read by the idle work; 0 keeps the GPU on from the next job */
-	return param_set_uint(val, kp);
+	int ret = param_set_uint(val, kp);
+
+	/* switched on at runtime: start the idle work (not at boot, before the device) */
+	if (!ret && idle_off && READ_ONCE(pstate_agx))
+		mod_delayed_work(system_wq, &idle_off_dwork, msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+	return ret;
 }
 
 static const struct kernel_param_ops idle_off_ops = {
@@ -531,8 +539,8 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 */
 	put32(agx, C, ktrace);
 	/*
-	 * Preemption off for TA jobs (bits: 0 TA, 1 3D, 2 CP): a preempted TA
-	 * job is restored with its pointers at 0 and faults.
+	 * Preemption off for TA jobs, for every reason (bits: 0 TA, 1 3D, 2 CP):
+	 * a preempted TA job is restored with its pointers at 0 and faults.
 	 */
 	put32(agx, C + 0x1c, 1);
 	/* The first power-up installs the job handlers only when set. */
@@ -688,28 +696,37 @@ static void agx_power_hold(struct agx_device *agx)
 		else if (ret > 400)
 			idle_slow++;
 	}
-	if (READ_ONCE(idle_off))
+	if (READ_ONCE(idle_off) && !idle_susp)
 		mod_delayed_work(system_wq, &idle_off_dwork, msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
+}
+
+/* q_lock held: let the firmware power the GPU down; false while something is in flight */
+static bool agx_idle_off(struct agx_device *agx)
+{
+	u32 i;
+
+	for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++)
+		if (READ_ONCE(agx->fl[i].fence))
+			return false;
+	if (get32(agx, agx->fwst + 0x20) || get32(agx, agx->fault_info))
+		return false;
+	if (!idle_on) {
+		if (agx_devctrl(agx, 0x10, 1) < 0)
+			dev_err_ratelimited(agx->dev, "GPU idle message not taken\n");
+		idle_on = true;
+	}
+	return true;
 }
 
 static void agx_idle_off_work(struct work_struct *work)
 {
 	struct agx_device *agx = READ_ONCE(pstate_agx);
-	bool busy = false;
-	u32 i;
 
 	if (!agx || !READ_ONCE(idle_off) || agx->wedged)
 		return;
 	mutex_lock(&agx->q_lock);
-	for (i = 0; i < AGX_RN_SETS + AGX_CP_SETS; i++)
-		busy |= !!READ_ONCE(agx->fl[i].fence);
-	if (busy || get32(agx, agx->fwst + 0x20) || get32(agx, agx->fault_info)) {
+	if (!idle_susp && !agx_idle_off(agx))
 		mod_delayed_work(system_wq, &idle_off_dwork, msecs_to_jiffies(READ_ONCE(idle_hold_ms)));
-	} else if (!idle_on) {
-		if (agx_devctrl(agx, 0x10, 1) < 0)
-			dev_err_ratelimited(agx->dev, "GPU idle message not taken\n");
-		idle_on = true;
-	}
 	mutex_unlock(&agx->q_lock);
 }
 
@@ -2110,23 +2127,42 @@ void agx_fw_set_instance(struct agx_device *agx)
 }
 
 /*
- * System sleep, with the scheduler stopped: no delayed push while the system
- * suspends. If nothing is in flight the firmware may power the GPU down right
- * away; with a job still in flight the GPU stays on.
+ * System sleep, with the scheduler stopped: no delayed push and no idle
+ * message while the system sleeps. The firmware may power the GPU down once
+ * the jobs still in flight are done (a TA job that finishes still kicks the
+ * 3D job of its render); waits up to 100 ms for that, else the GPU stays on.
  */
 void agx_fw_suspend(struct agx_device *agx)
 {
-	if (cancel_delayed_work_sync(&idle_off_dwork)) {
-		agx_idle_off_work(NULL);
-		/* it re-arms itself while a job is in flight; no message during the sleep */
-		cancel_delayed_work_sync(&idle_off_dwork);
+	bool want = READ_ONCE(idle_off), done = false;
+	int i;
+
+	cancel_delayed_work_sync(&idle_off_dwork);
+	for (i = 0; ; i++) {
+		mutex_lock(&agx->q_lock);
+		idle_susp = true;
+		if (want && !agx->wedged)
+			done = agx_idle_off(agx);
+		mutex_unlock(&agx->q_lock);
+		if (!want || done || agx->wedged || i == 20)
+			break;
+		msleep(5);
 	}
+	if (want && done)
+		dev_dbg(agx->dev, "suspend: GPU may power down (%d waits)\n", i);
+	else if (want)
+		dev_info(agx->dev, "suspend: GPU busy or wedged, it stays on in the sleep\n");
+	/* armed by a kick between the cancel and idle_susp */
+	cancel_delayed_work_sync(&idle_off_dwork);
 	hrtimer_cancel(&agx->gap_timer);
 	cancel_work_sync(&agx->gap_work);
 }
 
 void agx_fw_resume(struct agx_device *agx)
 {
+	mutex_lock(&agx->q_lock);
+	idle_susp = false;
+	mutex_unlock(&agx->q_lock);
 	/* a render held back by pipe_gap_us is pushed by agx_pending() */
 	if (READ_ONCE(pipe_gap_us))
 		queue_work(system_highpri_wq, &agx->gap_work);
