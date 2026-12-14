@@ -372,7 +372,8 @@ static int aop_mic_open(struct snd_pcm_substream *substream)
 		.channels_min = AOP_MIC_CHANNELS,
 		.channels_max = AOP_MIC_CHANNELS,
 		.periods_min = 2,
-		.periods_max = UINT_MAX,
+		/* the SIO driver has 32 descriptors per channel */
+		.periods_max = 16,
 		.period_bytes_min = 256,
 		.period_bytes_max = 0x4000,
 		.buffer_bytes_max = SIZE_MAX,
