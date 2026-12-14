@@ -24,7 +24,11 @@
 #include "dmaengine.h"
 #include "virt-dma.h"
 
-#define NCHANNELS_MAX	0x80
+/*
+ * The channel number is 8 bits in the messages. The AOP's PDM capture on
+ * A12Z is channel 0x8d, above the 0x80 that DisplayPort audio needed.
+ */
+#define NCHANNELS_MAX	0x100
 
 #define REG_CPU_CONTROL	0x44
 #define CPU_CONTROL_RUN BIT(4)
@@ -923,11 +927,13 @@ static int sio_probe(struct platform_device *pdev)
 	dma->device_prep_dma_cyclic = sio_prep_dma_cyclic;
 	dma->device_config = sio_device_config;
 
-	dma->directions = BIT(DMA_MEM_TO_DEV);
+	/* even channels transmit, odd ones receive (sio_chan_direction) */
+	dma->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_SEGMENT;
 	dma->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
 			       BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
 			       BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+	dma->src_addr_widths = dma->dst_addr_widths;
 
 	INIT_LIST_HEAD(&dma->channels);
 	for (i = 0; i < nchannels; i++) {
