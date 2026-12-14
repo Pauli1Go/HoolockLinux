@@ -66,25 +66,24 @@ MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
  * a later write is not seen (found by static analysis of the firmware: the
  * values are latched behind a dirty flag). +0x38 has to stay 0.
  *
- * Left on from the start the firmware sporadically started the first
- * geometry job after such a power-off before the GPU's state was loaded
- * again: a read at address 0 of the client's context, then a second fault it
- * did not handle, and the GPU stayed wedged. So the delay is latched at boot
- * with the switch off, and the host drives the switch with device control
- * 0x10: on (the firmware may power down) once nothing has been in flight for
- * idle_hold_ms, off before anything is submitted again. Off also powers the
- * GPU up synchronously; the message counts as taken only after that, and
- * only then the job is kicked.
+ * The host drives the switch with device control 0x10: on (the firmware
+ * may power down) once nothing has been in flight for idle_hold_ms, off
+ * before anything is submitted again. Off also powers the GPU up
+ * synchronously; the message counts as taken only after that, and only then
+ * the job is kicked.
  *
- * Off by default (0): even so, about one power-up in 50 to 100 leaves the
- * GPU in a state in which the next geometry job faults (read near address 0
- * of the client's context; the shader base register is right, the hardware's
- * automatic clock gating of the domain is not involved) and the firmware
- * does not recover. Until that is understood the GPU stays on; it costs
- * about 90 mW in system sleep. 6 (about 100 ms) switches the mechanism on.
- * Experimental, so it can only be set on the command line.
+ * The firmware also gates the GPU between frames when its utilization
+ * controller's demand is below pstate 1: at the end of a frame it drops to
+ * pstate 0 and arms a timer for the next one. With the power limit's
+ * override set (hwdata A +0x6d8, see agx_write_pstate()) the demand never
+ * gets there. Arming that gating preempts a TA job that is still running,
+ * and the restore of the job read address 0 of the client's context and
+ * wedged the GPU; RegionC +0x1c also keeps TA jobs from being preempted (see
+ * agx_build()). 6 (about 100 ms) is the
+ * default; 0 keeps the GPU on from the next job. The delay is latched at
+ * boot, so a runtime write only switches the mechanism on or off.
  */
-static unsigned int idle_off;
+static unsigned int idle_off = 6;
 static unsigned int idle_hold_ms = 100;
 module_param(idle_hold_ms, uint, 0444);
 MODULE_PARM_DESC(idle_hold_ms, "Idle time before the firmware may power the GPU down");
@@ -108,8 +107,8 @@ static const struct kernel_param_ops idle_off_ops = {
 	.set = idle_off_set,
 	.get = param_get_uint,
 };
-module_param_cb(idle_off, &idle_off_ops, &idle_off, 0444);
-MODULE_PARM_DESC(idle_off, "experimental, see the warning in agx_fw.c: idle ticks before the firmware may power the GPU down, 0 never");
+module_param_cb(idle_off, &idle_off_ops, &idle_off, 0644);
+MODULE_PARM_DESC(idle_off, "firmware ticks of 16 ms before an idle GPU powers down (6: about 100 ms), 0 never; at runtime only on/off");
 
 /*
  * 1: after a fault or hang the firmware halts; let it reset the GPU and go on
@@ -337,11 +336,17 @@ static void agx_write_idle_off(struct agx_device *agx)
  * 0x2000), the utilization controller's output scale (top - 1) * 100 / 95 per
  * top pstate, and the highest pstate, which the DVFS loop walks down from.
  * See the comments in the hwdata setup below.
+ *
+ * +0x6d8 overrides the power limit +0x6d4: after a power-off of two or more
+ * sample periods the firmware recomputes +0x6d4 from its power budget
+ * controller (+0x658..+0x6d0, all 0 here) unless the override is set. Without
+ * it the limit became 0 after the first idle power-off, and the firmware
+ * duty-cycled the GPU at every frame from then on (2 % of its speed).
  */
 static void agx_write_pstate(struct agx_device *agx, u32 ha, u32 hb)
 {
 	static const u16 lim[] = {
-		0x6d4, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
+		0x6d4, 0x6d8, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
 	};
 	static const u32 k[] = {
 		0, 0, 0x3f86bca2, 0x4006bca2, 0x404a1af3, 0x4086bca2, 0x40a86bca,
@@ -525,6 +530,11 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * agx_drain().
 	 */
 	put32(agx, C, ktrace);
+	/*
+	 * Preemption off for TA jobs (bits: 0 TA, 1 3D, 2 CP): a preempted TA
+	 * job is restored with its pointers at 0 and faults.
+	 */
+	put32(agx, C + 0x1c, 1);
 	/* The first power-up installs the job handlers only when set. */
 	put32(agx, C + 0xb1cc, 1);
 	/*
@@ -2100,12 +2110,17 @@ void agx_fw_set_instance(struct agx_device *agx)
 }
 
 /*
- * System sleep, with the scheduler stopped: no idle power-off message and no
- * delayed push while the system suspends. The GPU stays on (see agx_suspend()).
+ * System sleep, with the scheduler stopped: no delayed push while the system
+ * suspends. If nothing is in flight the firmware may power the GPU down right
+ * away; with a job still in flight the GPU stays on.
  */
 void agx_fw_suspend(struct agx_device *agx)
 {
-	cancel_delayed_work_sync(&idle_off_dwork);
+	if (cancel_delayed_work_sync(&idle_off_dwork)) {
+		agx_idle_off_work(NULL);
+		/* it re-arms itself while a job is in flight; no message during the sleep */
+		cancel_delayed_work_sync(&idle_off_dwork);
+	}
 	hrtimer_cancel(&agx->gap_timer);
 	cancel_work_sync(&agx->gap_work);
 }
