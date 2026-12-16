@@ -8,8 +8,10 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
@@ -19,6 +21,9 @@
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/random.h>
+#include <linux/sizes.h>
+#include <linux/unaligned.h>
 #include <linux/soc/apple/rtkit.h>
 
 #include "dmaengine.h"
@@ -869,6 +874,283 @@ static int sio_map_reserved(struct device *dev)
 	return 0;
 }
 
+/*
+ * A12Z: load the firmware without iBoot.
+ *
+ * iBoot loads SIO's firmware (siof) only with an APTicket that lists it.
+ * What it does then (RUN542, compared with a boot without the upload):
+ * copies __TEXT to IOVA 0x200000 and __DATA to 0x220000 behind dart-sio,
+ * writes the __DATA IOVA into one __TEXT word, sets the ASC memory window
+ * and the boot address with its lock bit (ascwrap +0x0, 0x200001, a 64 bit
+ * register). Without the upload that register reads 0, so the driver can
+ * do the same from a plain Mach-O (24B156 SmartIOFirmware_ASCv2, no ticket).
+ * When iBoot did load it (lock bit set), the driver leaves it alone.
+ *
+ * iBoot also fills the patchbay in __DATA, packed {fourcc reversed, u32
+ * size, value}, starting with "STKG": stack guard and PAC key (random), SoC
+ * and revision, the CPU and wrapper bases and DEVf. Without them the
+ * firmware hangs early, before RTKit says hello (RUN542).
+ */
+#define ASCWRAP_BOOT		0x0
+#define ASCWRAP_BOOT_LOCK	BIT(0)
+
+#define SIO_TEXT_IOVA		0x200000
+#define SIO_IOVA_PAGE		SZ_16K	/* dart-sio page size */
+#define SIO_IOVA_END		0x400000 /* below dma-iommu's top-down allocations; checked free */
+
+/*
+ * The ASC memory window iBoot sets before the boot address (iBSS
+ * 11881.140.96; values read back in RUN542): r1 = __TEXT, r2 = the gap up
+ * to __DATA, each as first and last 4 KiB page, 64 bit stores, then the
+ * permissions (0x53: r1 only) and bit 0 of +0x38, which locks it until
+ * reset. Locked already: leave it if r1 matches.
+ */
+static int sio_window(struct device *dev, void __iomem *w, u64 text, u64 text_end, u64 data)
+{
+	if (readq(w + 0x38) & BIT(0)) {
+		if (readq(w + 0x10) != text)
+			return dev_err_probe(dev, -EBUSY, "ASC window locked at %#llx\n",
+					     readq(w + 0x10));
+		return 0;
+	}
+	writeq(text, w + 0x10);
+	writeq(text_end - SZ_4K, w + 0x18);
+	writeq(text_end, w + 0x20);
+	writeq(data - SZ_4K, w + 0x28);
+	writeq(0x53, w + 0x30);
+	writeq(1, w + 0x38);
+	return 0;
+}
+
+struct sio_fw_variant {
+	const char *fw_name;
+	u32 data_iova_word;	/* __TEXT offset of the u64 __DATA IOVA */
+};
+
+static const struct sio_fw_variant sio_fw_t8027 = {
+	.fw_name = "apple/sio-t8027.bin",
+	.data_iova_word = 0x123c,
+};
+
+struct sio_patch {
+	const char *key;
+	u32 size;
+	u64 val;
+	bool random;
+};
+
+/* Finds the patchbay in @data by its first key and sets the given entries. */
+static int sio_patchbay(struct device *dev, u8 *data, size_t len,
+			const struct sio_patch *p, int n)
+{
+	static const u8 first[8] = { 'G', 'K', 'T', 'S', 8, 0, 0, 0 };
+	size_t off, start;
+	int i, done = 0;
+
+	for (start = 0; start + sizeof(first) <= len; start += 4)
+		if (!memcmp(data + start, first, sizeof(first)))
+			break;
+	if (start + sizeof(first) > len)
+		return dev_err_probe(dev, -EINVAL, "firmware has no patchbay\n");
+
+	for (off = start; off + 8 <= len;) {
+		u32 size = get_unaligned_le32(data + off + 4);
+		u8 key[4];
+
+		for (i = 0; i < 4; i++)
+			key[i] = data[off + 3 - i];
+		if (!size || size > 256 || off + 8 + size > len ||
+		    !isprint(key[0]) || !isprint(key[1]) || !isprint(key[2]) || !isprint(key[3]))
+			break;
+		for (i = 0; i < n; i++) {
+			u64 v = p[i].val;
+
+			if (memcmp(key, p[i].key, 4) || size != p[i].size)
+				continue;
+			if (p[i].random) {
+				get_random_bytes(&v, sizeof(v));
+				/* low byte 0 as in iBoot's value; bit 8 keeps it nonzero */
+				v &= ~0xffULL;
+				v |= BIT_ULL(8);
+			}
+			memcpy(data + off + 8, &v, size);	/* little endian */
+			done++;
+		}
+		off += 8 + size;
+	}
+	if (done != n)
+		return dev_err_probe(dev, -EINVAL, "patchbay: %d of %d entries found\n", done, n);
+	return 0;
+}
+
+/* LC_SEGMENT_64 by name: file data, VM address, VM and file size */
+static const u8 *sio_fw_seg(const struct firmware *fw, const char *name,
+			    u64 *vm, u64 *vmsize, u64 *filesize)
+{
+	u32 ncmds, i, off = 32;
+
+	if (fw->size < 32 || get_unaligned_le32(fw->data) != 0xfeedfacf)
+		return NULL;
+	ncmds = get_unaligned_le32(fw->data + 16);
+	for (i = 0; i < ncmds && off + 72 <= fw->size; i++) {
+		u32 cmd = get_unaligned_le32(fw->data + off);
+		u32 len = get_unaligned_le32(fw->data + off + 4);
+		u64 fileoff;
+
+		if (len < 8 || off + len > fw->size)
+			return NULL;
+		if (cmd == 0x19 && !strncmp(fw->data + off + 8, name, 16)) {
+			*vm = get_unaligned_le64(fw->data + off + 24);
+			*vmsize = get_unaligned_le64(fw->data + off + 32);
+			fileoff = get_unaligned_le64(fw->data + off + 40);
+			*filesize = get_unaligned_le64(fw->data + off + 48);
+			if (*filesize > *vmsize || fileoff > fw->size ||
+			    *filesize > fw->size - fileoff)
+				return NULL;
+			return fw->data + fileoff;
+		}
+		off += len;
+	}
+	return NULL;
+}
+
+/* Copies a segment into zeroed pages (the rest of vmsize stays 0), maps it. */
+static int sio_fw_map(struct device *dev, struct iommu_domain *dom, u64 iova,
+		      const u8 *src, u64 filesize, u64 vmsize)
+{
+	size_t size = ALIGN(vmsize, SIO_IOVA_PAGE), off;
+	struct page *pages;
+	dma_addr_t tmp;
+	int ret;
+
+	if (iova + size > SIO_IOVA_END)
+		return dev_err_probe(dev, -EINVAL, "firmware IOVA %#llx+%#zx past %#x\n",
+				     iova, size, SIO_IOVA_END);
+	for (off = 0; off < size; off += SIO_IOVA_PAGE)
+		if (iommu_iova_to_phys(dom, iova + off))
+			return dev_err_probe(dev, -EBUSY, "firmware IOVA %#llx in use\n",
+					     iova + off);
+	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(size));
+	if (!pages)
+		return -ENOMEM;
+	memcpy(page_address(pages), src, filesize);
+	/* clean to the point of coherency for the coprocessor */
+	tmp = dma_map_page(dev, pages, 0, size, DMA_TO_DEVICE);
+	if (dma_mapping_error(dev, tmp)) {
+		__free_pages(pages, get_order(size));
+		return -ENOMEM;
+	}
+	dma_unmap_page(dev, tmp, size, DMA_TO_DEVICE);
+	/* the pages stay with the SIO until reboot, like the firmware itself */
+	ret = iommu_map(dom, iova, page_to_phys(pages), size,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret)
+		__free_pages(pages, get_order(size));
+	return ret;
+}
+
+static int sio_load_firmware(struct sio_data *sio, void __iomem *wrap,
+			     void __iomem *window, const struct sio_fw_variant *var)
+{
+	struct device *dev = sio->dev;
+	struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
+	const char *fw_name = var->fw_name;
+	const struct firmware *fw;
+	u64 tvm, tsize, tfile, dvm, dsize, dfile, data_iova;
+	const u8 *text, *data;
+	u8 *tcopy = NULL, *dcopy = NULL;
+	struct resource *res = platform_get_resource_byname(to_platform_device(dev),
+							    IORESOURCE_MEM, "asc");
+	int ret;
+
+	if (!dom)
+		return dev_err_probe(dev, -ENODEV, "no dart-sio domain\n");
+	of_property_read_string(dev->of_node, "firmware-name", &fw_name);
+	ret = request_firmware(&fw, fw_name, dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "firmware not preloaded and no %s\n", fw_name);
+
+	ret = -EINVAL;
+	text = sio_fw_seg(fw, "__TEXT", &tvm, &tsize, &tfile);
+	data = sio_fw_seg(fw, "__DATA", &dvm, &dsize, &dfile);
+	if (!text || !data || tvm || tfile < var->data_iova_word + 8 ||
+	    get_unaligned_le64(text + var->data_iova_word)) {
+		dev_err(dev, "%s: not the expected Mach-O\n", fw_name);
+		goto out;
+	}
+	/* where iBoot puts it: the next 128 KiB boundary after __TEXT */
+	data_iova = SIO_TEXT_IOVA + ALIGN(tsize, SZ_128K);
+
+	if (!res)
+		goto out;
+	ret = -ENOMEM;
+	tcopy = kmemdup(text, tfile, GFP_KERNEL);
+	dcopy = kvmemdup(data, dfile, GFP_KERNEL);
+	if (!tcopy || !dcopy)
+		goto out;
+	put_unaligned_le64(data_iova, tcopy + var->data_iova_word);
+	{
+		/* the values iBoot writes on J417 (RUN542) */
+		const struct sio_patch patches[] = {
+			{ "STKG", 8, 0, true },
+			{ "PACE", 8, 0, true },
+			{ "SOC_", 4, 0x8027 },
+			{ "SOCR", 4, 1 },
+			{ "CpAd", 8, res->start - 0x400000 },
+			{ "WrAd", 8, res->start },
+			{ "DEVf", 1, 1 },
+		};
+
+		ret = sio_patchbay(dev, dcopy, dfile, patches, ARRAY_SIZE(patches));
+		if (ret)
+			goto out;
+	}
+
+	ret = sio_fw_map(dev, dom, SIO_TEXT_IOVA, tcopy, tfile, tsize);
+	if (!ret) {
+		ret = sio_fw_map(dev, dom, data_iova, dcopy, dfile, dsize);
+		/* free the IOVA again for a later probe (the __TEXT pages leak) */
+		if (ret)
+			iommu_unmap(dom, SIO_TEXT_IOVA, ALIGN(tsize, SIO_IOVA_PAGE));
+	}
+	if (ret) {
+		dev_err(dev, "mapping the firmware failed (%d)\n", ret);
+		goto out;
+	}
+
+	ret = sio_window(dev, window, SIO_TEXT_IOVA,
+			 SIO_TEXT_IOVA + ALIGN(tsize, SIO_IOVA_PAGE), data_iova);
+	if (ret)
+		goto out;
+	/*
+	 * One 64 bit store of addr | 1, the upper bits 0, as iBoot does; a 32
+	 * bit write is ignored (RUN542). The register keeps bits 35:11 and
+	 * locks with bit 0.
+	 */
+	writeq(SIO_TEXT_IOVA | ASCWRAP_BOOT_LOCK, wrap + ASCWRAP_BOOT);
+	if ((readq(wrap + ASCWRAP_BOOT) & (GENMASK_ULL(35, 11) | ASCWRAP_BOOT_LOCK)) !=
+	    (SIO_TEXT_IOVA | ASCWRAP_BOOT_LOCK)) {
+		dev_err(dev, "boot address did not stick (%#llx)\n",
+			readq(wrap + ASCWRAP_BOOT));
+		ret = -EIO;
+		goto out;
+	}
+	/*
+	 * Nothing else: ascwrap +0x1c00.. look like tunables after a boot, but
+	 * they are the SIO CPU's own status registers. Writing them before it
+	 * runs leaves an L2C error (L2C_ERR_ADR 0x236051c00) that the firmware
+	 * takes as a fatal SError at its first unmask (RUN542).
+	 */
+	dev_info(dev, "loaded %s: __TEXT %#llx bytes at IOVA %#x, __DATA %#llx at %#llx\n",
+		 fw_name, tsize, SIO_TEXT_IOVA, dsize, data_iova);
+	ret = 0;
+out:
+	kfree(tcopy);
+	kvfree(dcopy);
+	release_firmware(fw);
+	return ret;
+}
+
 static int sio_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -949,6 +1231,24 @@ static int sio_probe(struct platform_device *pdev)
 	err = sio_map_reserved(&pdev->dev);
 	if (err)
 		return err;
+
+	/* A12Z: no ticket, no iBoot upload: load the firmware here */
+	if (of_device_is_compatible(np, "apple,t8027-sio")) {
+		void __iomem *wrap = devm_platform_ioremap_resource_byname(pdev, "ascwrap");
+		void __iomem *window = devm_platform_ioremap_resource_byname(pdev, "window");
+
+		if (IS_ERR(wrap))
+			return dev_err_probe(&pdev->dev, PTR_ERR(wrap), "no ascwrap\n");
+		if (IS_ERR(window))
+			return dev_err_probe(&pdev->dev, PTR_ERR(window), "no ASC window\n");
+		if (readq(wrap + ASCWRAP_BOOT) & ASCWRAP_BOOT_LOCK) {
+			dev_info(&pdev->dev, "firmware preloaded by iBoot\n");
+		} else {
+			err = sio_load_firmware(sio, wrap, window, &sio_fw_t8027);
+			if (err)
+				return err;
+		}
+	}
 
 	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
 
@@ -1033,4 +1333,5 @@ module_platform_driver(apple_sio_driver);
 
 MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("Driver for SIO coprocessor on Apple SoCs");
+MODULE_FIRMWARE("apple/sio-t8027.bin");
 MODULE_LICENSE("Dual MIT/GPL");
