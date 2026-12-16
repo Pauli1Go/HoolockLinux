@@ -1034,4 +1034,18 @@ config INPUT_MACSMC
 	  To compile this driver as a module, choose M here: the
 	  module will be called macsmc-input.
 
+config INPUT_MACSMC_HALL
+	bool "iPad hall effect sensors (cover) as lid switch"
+	depends on INPUT_MACSMC
+	help
+	  iPads report their cover hall sensors as SMC button events
+	  (index 9 'halleffect', key bHES, and index 8 'halleffect1', key
+	  bHE1) instead of the MacBook lid event. With this option
+	  macsmc-input can report the front sensor as SW_LID.
+
+	  The code stays inactive unless the device tree marks the SMC with
+	  apple,hall-sensors or the module parameter hall=1 is given.
+
+	  If unsure, say N.
+
 endif

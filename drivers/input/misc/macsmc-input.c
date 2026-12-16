@@ -12,6 +12,7 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/reboot.h>
 
 /**
@@ -22,6 +23,8 @@
  * @nb: Notifier block used for incoming events from SMC (e.g. button pressed down)
  * @wakeup_mode: Set to true when system is suspended and power button events should wake it
  * @force_shutdown: True if force reset should shutdown, false if system should restart
+ * @hall: True if the iPad hall sensors are handled (CONFIG_INPUT_MACSMC_HALL)
+ * @hall_flap_sw: True if the second hall sensor is reported as SW_MACHINE_COVER
  */
 struct macsmc_input {
 	struct device *dev;
@@ -30,6 +33,10 @@ struct macsmc_input {
 	struct notifier_block nb;
 	bool wakeup_mode;
 	bool force_shutdown;
+#ifdef CONFIG_INPUT_MACSMC_HALL
+	bool hall;
+	bool hall_flap_sw;
+#endif
 };
 
 #define SMC_EV_BTN 0x7201
@@ -43,10 +50,220 @@ struct macsmc_input {
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
 
+#ifdef CONFIG_INPUT_MACSMC_HALL
+/*
+ * iPad cover sensors. The SMC firmware reads them from PMU GPIOs 11 and 1
+ * and reports them like buttons: in iPadOS (AppleSMCPMU, 24B156) button
+ * index 9 is usage 0xff09/0x01 'halleffect' and index 8 is 0xff09/0x02
+ * 'halleffect1'. The current state is in the key that the ADT buttons node
+ * names (function-button_halleffect = bHES, _halleffect1 = bHE1). Which SMC
+ * value means "closed": measured on j417 with a cover, bHE1 is 1 when closed.
+ */
+#define SMC_EV_PMU_GPIO		0x7202
+#define BTN_HALL_FLAP		0x09 /* 'halleffect', key bHES, stayed 1 in the cover test */
+#define BTN_HALL_COVER		0x08 /* 'halleffect1', key bHE1, front cover: 1 = closed */
+
+static int hall = -1;
+module_param(hall, int, 0444);
+MODULE_PARM_DESC(hall, "iPad hall sensors: -1 = as the device tree says (default), 0 = off, 1 = on");
+
+static bool hall_invert;
+module_param(hall_invert, bool, 0644);
+MODULE_PARM_DESC(hall_invert, "Report the cover as closed when the SMC value is 0 (default: when it is not 0)");
+
+static bool hall_flap_switch;
+module_param(hall_flap_switch, bool, 0444);
+MODULE_PARM_DESC(hall_flap_switch, "Also report the second hall sensor (halleffect) as SW_MACHINE_COVER");
+
+static bool macsmc_input_hall_closed(u8 active)
+{
+	return active != READ_ONCE(hall_invert);
+}
+
+/* A button key of one to four bytes; like iPadOS, any value but 0 is active. */
+static int macsmc_input_read_button_key(struct apple_smc *smc, smc_key key, u8 *active)
+{
+	struct apple_smc_key_info info;
+	u8 buf[4] = {};
+	int ret, i;
+
+	ret = apple_smc_get_key_info(smc, key, &info);
+	if (ret < 0)
+		return ret;
+	if (!info.size || info.size > sizeof(buf))
+		return -EMSGSIZE;
+
+	ret = apple_smc_read(smc, key, buf, info.size);
+	if (ret < 0)
+		return ret;
+
+	*active = 0;
+	for (i = 0; i < info.size; i++)
+		*active |= buf[i];
+	*active = !!*active;
+	return 0;
+}
+
+static void macsmc_input_hall_cover(struct macsmc_input *smcin, u8 active)
+{
+	bool closed = macsmc_input_hall_closed(active);
+
+	dev_dbg(smcin->dev, "cover hall sensor %u, lid %s\n", active,
+		closed ? "closed" : "open");
+
+	/* Only opening the cover wakes the system, as for the MacBook lid */
+	pm_wakeup_dev_event(smcin->dev, 0, smcin->wakeup_mode && !closed);
+	input_report_switch(smcin->input, SW_LID, closed);
+	input_sync(smcin->input);
+}
+
+static bool macsmc_input_hall_event(struct macsmc_input *smcin, u8 button, u8 state)
+{
+	if (!smcin->hall)
+		return false;
+
+	switch (button) {
+	case BTN_HALL_COVER:
+		macsmc_input_hall_cover(smcin, state);
+		return true;
+	case BTN_HALL_FLAP:
+		dev_dbg(smcin->dev, "second hall sensor (halleffect) %u\n", state);
+		if (smcin->hall_flap_sw) {
+			input_report_switch(smcin->input, SW_MACHINE_COVER, state);
+			input_sync(smcin->input);
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void macsmc_input_hall_other_event(struct macsmc_input *smcin, unsigned long event)
+{
+	/* Not expected for the hall sensors; logged to find out if they come this way */
+	if (smcin->hall && (event >> 16) == SMC_EV_PMU_GPIO)
+		dev_dbg(smcin->dev, "SMC PMU GPIO event %04lx\n", event & 0xffff);
+}
+
+static void macsmc_input_hall_sync(struct macsmc_input *smcin)
+{
+	u8 active;
+
+	if (!smcin->hall)
+		return;
+
+	if (macsmc_input_read_button_key(smcin->smc, SMC_KEY(bHE1), &active) >= 0) {
+		input_report_switch(smcin->input, SW_LID, macsmc_input_hall_closed(active));
+		input_sync(smcin->input);
+	}
+	if (smcin->hall_flap_sw &&
+	    macsmc_input_read_button_key(smcin->smc, SMC_KEY(bHES), &active) >= 0) {
+		input_report_switch(smcin->input, SW_MACHINE_COVER, active);
+		input_sync(smcin->input);
+	}
+}
+
+/* Called before input_register_device(); the states are reported like MSLD's */
+static void macsmc_input_hall_probe(struct macsmc_input *smcin, bool have_lid)
+{
+	struct device_node *smc_np = smcin->dev->parent->of_node;
+	u8 cover = 0, flap = 0;
+	int cover_ret, flap_ret;
+
+	if (hall == 0 ||
+	    (hall < 0 && !of_property_read_bool(smc_np, "apple,hall-sensors")))
+		return;
+
+	if (have_lid) {
+		dev_warn(smcin->dev, "hall sensors ignored, this SMC has the MSLD lid key\n");
+		return;
+	}
+
+	smcin->hall = true;
+	smcin->hall_flap_sw = hall_flap_switch;
+	input_set_capability(smcin->input, EV_SW, SW_LID);
+	if (smcin->hall_flap_sw)
+		input_set_capability(smcin->input, EV_SW, SW_MACHINE_COVER);
+
+	cover_ret = macsmc_input_read_button_key(smcin->smc, SMC_KEY(bHE1), &cover);
+	if (cover_ret < 0)
+		dev_warn(smcin->dev, "cannot read bHE1 (%d), lid starts as open\n", cover_ret);
+	else
+		input_report_switch(smcin->input, SW_LID, macsmc_input_hall_closed(cover));
+
+	flap_ret = macsmc_input_read_button_key(smcin->smc, SMC_KEY(bHES), &flap);
+	if (flap_ret >= 0 && smcin->hall_flap_sw)
+		input_report_switch(smcin->input, SW_MACHINE_COVER, flap);
+
+	dev_info(smcin->dev, "hall sensors on: bHE1 %d, bHES %d, lid %s%s\n",
+		 cover_ret < 0 ? cover_ret : cover, flap_ret < 0 ? flap_ret : flap,
+		 cover_ret < 0 ? "unknown" : macsmc_input_hall_closed(cover) ? "closed" : "open",
+		 hall_invert ? " (inverted)" : "");
+}
+
+static ssize_t hall_show(struct device *dev, char *buf, smc_key key)
+{
+	struct macsmc_input *smcin = dev_get_drvdata(dev);
+	u8 active;
+	int ret;
+
+	ret = macsmc_input_read_button_key(smcin->smc, key, &active);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%u\n", active);
+}
+
+/* Current SMC values, read on every access (not inverted) */
+static ssize_t hall_cover_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return hall_show(dev, buf, SMC_KEY(bHE1));
+}
+static DEVICE_ATTR_RO(hall_cover);
+
+static ssize_t hall_flap_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return hall_show(dev, buf, SMC_KEY(bHES));
+}
+static DEVICE_ATTR_RO(hall_flap);
+
+static struct attribute *macsmc_input_hall_attrs[] = {
+	&dev_attr_hall_cover.attr,
+	&dev_attr_hall_flap.attr,
+	NULL
+};
+
+static umode_t macsmc_input_hall_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct macsmc_input *smcin = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return smcin && smcin->hall ? attr->mode : 0;
+}
+
+static const struct attribute_group macsmc_input_hall_group = {
+	.attrs = macsmc_input_hall_attrs,
+	.is_visible = macsmc_input_hall_visible,
+};
+__ATTRIBUTE_GROUPS(macsmc_input_hall);
+#define MACSMC_INPUT_DEV_GROUPS macsmc_input_hall_groups
+#else
+static inline bool macsmc_input_hall_event(struct macsmc_input *smcin, u8 button, u8 state)
+{
+	return false;
+}
+
+static inline void macsmc_input_hall_other_event(struct macsmc_input *smcin, unsigned long event) {}
+static inline void macsmc_input_hall_sync(struct macsmc_input *smcin) {}
+static inline void macsmc_input_hall_probe(struct macsmc_input *smcin, bool have_lid) {}
+#define MACSMC_INPUT_DEV_GROUPS NULL
+#endif
+
 static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long event)
 {
 	u8 button = (event >> 8) & 0xff;
 	u8 state = !!(event & 0xff);
+
+	if (macsmc_input_hall_event(smcin, button, state))
+		return;
 
 	switch (button) {
 	case BTN_POWER:
@@ -118,6 +335,7 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 		return NOTIFY_OK;
 	default:
 		/* SMC event meant for another driver */
+		macsmc_input_hall_other_event(smcin, event);
 		return NOTIFY_DONE;
 	}
 }
@@ -183,6 +401,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 		else
 			input_report_switch(smcin->input, SW_LID, val);
 	}
+
+	macsmc_input_hall_probe(smcin, have_lid);
 
 	if (have_power && !is_t8012) {
 		u32 val;
@@ -253,6 +473,9 @@ static void macsmc_input_pm_complete(struct device *dev)
 	struct macsmc_input *smcin = dev_get_drvdata(dev);
 
 	smcin->wakeup_mode = false;
+
+	/* An event may have been lost while the system slept */
+	macsmc_input_hall_sync(smcin);
 }
 
 static const struct dev_pm_ops macsmc_input_pm_ops = {
@@ -264,6 +487,7 @@ static struct platform_driver macsmc_input_driver = {
 	.driver = {
 		.name = "macsmc-input",
 		.pm = &macsmc_input_pm_ops,
+		.dev_groups = MACSMC_INPUT_DEV_GROUPS,
 	},
 	.probe = macsmc_input_probe,
 };
