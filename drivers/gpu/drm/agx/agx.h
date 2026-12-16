@@ -140,6 +140,9 @@ struct agx_device {
 
 /* agx_fw.c */
 int agx_fw_init(struct agx_device *agx, void __iomem *asc);
+const struct asc_segment *agx_fw_loaded_segs(void);
+int agx_fw_load(struct agx_device *agx, void __iomem *boot, void __iomem *window,
+		phys_addr_t asc_base);
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream);
 int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,

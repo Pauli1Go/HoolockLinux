@@ -844,6 +844,38 @@ static int agx_probe(struct platform_device *pdev)
 	dev_info(dev, "step: power domain is on\n");
 	msleep(300);
 
+	/* RUN542: no ticket, no iBoot upload: load the firmware here */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "boot");
+	if (res) {
+		struct resource *ascres = platform_get_resource_byname(pdev, IORESOURCE_MEM, "asc");
+		/* the platform helper maps non-posted (nonposted-mmio); posted writes hang the AP */
+		void __iomem *boot = devm_platform_ioremap_resource_byname(pdev, "boot");
+		void __iomem *window = devm_platform_ioremap_resource_byname(pdev, "window");
+
+		if (IS_ERR(boot))
+			return PTR_ERR(boot);
+		if (IS_ERR(window))
+			return PTR_ERR(window);
+		if (!ascres)
+			return -EINVAL;
+		if (readq(boot) & BIT_ULL(0)) {
+			/* locked: iBoot loaded it, or an earlier probe of ours did */
+			if (!agx->nsegs && agx_fw_loaded_segs()) {
+				agx->segs = agx_fw_loaded_segs();
+				agx->nsegs = 2;
+				dev_info(dev, "firmware loaded by an earlier probe\n");
+			} else {
+				dev_info(dev, "firmware preloaded by iBoot\n");
+			}
+		} else {
+			ret = agx_fw_load(agx, boot, window, ascres->start);
+			if (ret)
+				return ret;
+		}
+	}
+	if (!agx->nsegs)
+		return dev_err_probe(dev, -ENODEV, "no firmware segments\n");
+
 	ret = agx_fw_init(agx, asc);
 	if (ret)
 		return ret;

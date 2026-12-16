@@ -13,6 +13,9 @@
 #include <linux/delay.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/random.h>
+#include <linux/sizes.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/slab.h>
@@ -1955,6 +1958,266 @@ const struct apple_rtkit_ops agx_rtk_ops = {
  * Boot the firmware, hand it the init block and bring the GPU up. The
  * firmware cannot be restarted, so this runs once per boot.
  */
+/*
+ * A12Z: load the GPU firmware without iBoot (no ticket, RUN542).
+ *
+ * iBoot loads gfxf only with an APTicket that lists it. What it does then:
+ * copies __TEXT and __DATA to DRAM, writes the __DATA physical address into
+ * the __TEXT word at 0x423c, fills the patchbay in __DATA (stack guard,
+ * SoC and revision, the ASC bases, DEVf), adds segment-ranges to the ADT
+ * and sets the 64 bit boot register (ADT gfx-asc reg[1], 0x206050000) to
+ * the __TEXT physical address with bit 0, which locks it; before that it
+ * sets the ASC memory window. The firmware starts with its MMU off at that
+ * address. This does the same from the plain Mach-O of armfw_g11g (20G81),
+ * __DATA 16 KiB behind __TEXT. All wrapper writes must be non-posted.
+ */
+#define AGX_FW_NAME		"apple/agx-g11g-20G81.bin"
+#define AGX_FW_DATA_WORD	0x423c
+#define AGX_BOOT_LOCK		BIT_ULL(0)
+
+static const u8 *agx_fw_seg(const struct firmware *fw, const char *name,
+			    u64 *vm, u64 *vmsize, u64 *filesize)
+{
+	u32 ncmds, i, off = 32;
+
+	if (fw->size < 32 || get_unaligned_le32(fw->data) != 0xfeedfacf)
+		return NULL;
+	ncmds = get_unaligned_le32(fw->data + 16);
+	for (i = 0; i < ncmds && off + 72 <= fw->size; i++) {
+		u32 cmd = get_unaligned_le32(fw->data + off);
+		u32 len = get_unaligned_le32(fw->data + off + 4);
+		u64 fileoff;
+
+		if (len < 8 || off + len > fw->size)
+			return NULL;
+		if (cmd == 0x19 && !strncmp(fw->data + off + 8, name, 16)) {
+			*vm = get_unaligned_le64(fw->data + off + 24);
+			*vmsize = get_unaligned_le64(fw->data + off + 32);
+			fileoff = get_unaligned_le64(fw->data + off + 40);
+			*filesize = get_unaligned_le64(fw->data + off + 48);
+			if (*filesize > *vmsize || fileoff > fw->size ||
+			    *filesize > fw->size - fileoff)
+				return NULL;
+			return fw->data + fileoff;
+		}
+		off += len;
+	}
+	return NULL;
+}
+
+struct agx_patch {
+	const char *key;
+	u32 size;
+	u64 val;
+	bool random;
+};
+
+static int agx_patchbay(struct device *dev, u8 *data, size_t len,
+			const struct agx_patch *p, int n)
+{
+	static const u8 first[8] = { 'G', 'K', 'T', 'S', 8, 0, 0, 0 };
+	size_t off, start;
+	int i, done = 0;
+
+	for (start = 0; start + sizeof(first) <= len; start += 4)
+		if (!memcmp(data + start, first, sizeof(first)))
+			break;
+	if (start + sizeof(first) > len)
+		return dev_err_probe(dev, -EINVAL, "firmware has no patchbay\n");
+	for (off = start; off + 8 <= len;) {
+		u32 size = get_unaligned_le32(data + off + 4);
+		u8 key[4];
+
+		for (i = 0; i < 4; i++)
+			key[i] = data[off + 3 - i];
+		if (!size || size > 256 || off + 8 + size > len ||
+		    key[0] < 0x20 || key[0] > 0x7e || key[3] < 0x20 || key[3] > 0x7e)
+			break;
+		for (i = 0; i < n; i++) {
+			u64 v = p[i].val;
+
+			if (memcmp(key, p[i].key, 4) || size != p[i].size)
+				continue;
+			if (p[i].random) {
+				get_random_bytes(&v, sizeof(v));
+				/* low byte 0 as in iBoot's value; bit 8 keeps it nonzero */
+				v = (v & ~0xffULL) | BIT_ULL(8);
+			}
+			memcpy(data + off + 8, &v, size);
+			done++;
+		}
+		off += 8 + size;
+	}
+	if (done != n)
+		return dev_err_probe(dev, -EINVAL, "patchbay: %d of %d entries found\n", done, n);
+	return 0;
+}
+
+/*
+ * The ASC memory window iBoot sets before the boot address (iBSS
+ * 11881.140.96; values read back in RUN542): r1 = __TEXT, r2 = the gap up
+ * to __DATA, each as first and last 4 KiB page, 64 bit stores, then the
+ * permissions (0x53: r1 only) and bit 0 of +0x38, which locks it until
+ * reset. Locked already: leave it if r1 matches.
+ */
+static int agx_window(struct device *dev, void __iomem *w, u64 text, u64 text_end, u64 data)
+{
+	if (readq(w + 0x38) & BIT(0)) {
+		if (readq(w + 0x10) != text)
+			return dev_err_probe(dev, -EBUSY, "ASC window locked at %#llx\n",
+					     readq(w + 0x10));
+		return 0;
+	}
+	writeq(text, w + 0x10);
+	writeq(text_end - SZ_4K, w + 0x18);
+	writeq(text_end, w + 0x20);
+	writeq(data - SZ_4K, w + 0x28);
+	writeq(0x53, w + 0x30);
+	writeq(1, w + 0x38);
+	return 0;
+}
+
+/*
+ * The segment list of a firmware this driver loaded. Kept past a failed
+ * probe like the pages: once the boot register is locked, a later probe
+ * can only use what was loaded then.
+ */
+static struct asc_segment *agx_loaded_segs;
+
+const struct asc_segment *agx_fw_loaded_segs(void)
+{
+	return agx_loaded_segs;
+}
+
+int agx_fw_load(struct agx_device *agx, void __iomem *boot, void __iomem *window,
+		phys_addr_t asc_base)
+{
+	struct device *dev = agx->dev;
+	const struct firmware *fw;
+	u64 tvm, tsize, tfile, dvm, dsize, dfile, text_len, total;
+	struct asc_segment *segs;
+	phys_addr_t phys, data_phys;
+	struct page *pages;
+	const u8 *text, *data;
+	dma_addr_t tmp;
+	u8 *p;
+	int ret;
+
+	ret = request_firmware(&fw, AGX_FW_NAME, dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "firmware not preloaded and no %s\n", AGX_FW_NAME);
+	ret = -EINVAL;
+	text = agx_fw_seg(fw, "__TEXT", &tvm, &tsize, &tfile);
+	data = agx_fw_seg(fw, "__DATA", &dvm, &dsize, &dfile);
+	if (!text || !data || tvm || tfile < AGX_FW_DATA_WORD + 8 ||
+	    get_unaligned_le64(text + AGX_FW_DATA_WORD) || dvm != ALIGN(tsize, SZ_16K)) {
+		dev_err(dev, "%s: not the expected Mach-O\n", AGX_FW_NAME);
+		goto out;
+	}
+	text_len = ALIGN(tsize, SZ_16K);
+	/* a 16 KiB gap after __TEXT, window r2, as iBoot leaves it */
+	total = text_len + SZ_16K + ALIGN(dsize, SZ_16K);
+
+	ret = -ENOMEM;
+	/*
+	 * The pages stay with the firmware until reboot; they are not reserved
+	 * memory, so a kexec'd kernel must not be used while the GPU runs.
+	 */
+	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(total));
+	if (!pages)
+		goto out;
+	phys = page_to_phys(pages);
+	data_phys = phys + text_len + SZ_16K;
+	p = page_address(pages);
+	memcpy(p, text, tfile);
+	memcpy(p + text_len + SZ_16K, data, dfile);
+	put_unaligned_le64(data_phys, p + AGX_FW_DATA_WORD);
+	{
+		/* the values iBoot writes on J417 (RUN542) */
+		const struct agx_patch patches[] = {
+			{ "STKG", 8, 0, true },
+			{ "SOC_", 4, 0x8027 },
+			{ "SOCR", 4, 1 },
+			{ "CpAd", 8, asc_base - 0x400000 },
+			{ "WrAd", 8, asc_base },
+			{ "DEVf", 1, 1 },
+		};
+
+		ret = agx_patchbay(dev, p + text_len + SZ_16K, dfile, patches, ARRAY_SIZE(patches));
+		if (ret)
+			goto out_free;
+	}
+	/* clean and invalidate: the driver reads __DATA back through the linear map */
+	tmp = dma_map_page(dev, pages, 0, total, DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dev, tmp)) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	dma_unmap_page(dev, tmp, total, DMA_BIDIRECTIONAL);
+
+	/* what iBoot puts in the ADT's segment-ranges; the driver finds buffers by it */
+	ret = -ENOMEM;
+	segs = kcalloc(2, sizeof(*segs), GFP_KERNEL);
+	if (!segs)
+		goto out_free;
+	segs[0].phys = cpu_to_le64(phys);
+	segs[0].iova = cpu_to_le64(0);
+	segs[0].remap = cpu_to_le64(phys);
+	segs[0].size = cpu_to_le32(tsize);
+	segs[0].flags = cpu_to_le32(1);
+	segs[1].phys = cpu_to_le64(data_phys);
+	segs[1].iova = cpu_to_le64(dvm);
+	segs[1].remap = cpu_to_le64(data_phys);
+	segs[1].size = cpu_to_le32(dsize);
+	segs[1].flags = cpu_to_le32(0);
+
+	/*
+	 * As iBoot (iBSS 11881.140.96): after the GFX domain is on, wait for
+	 * fender +0x1018 bits 4:0 to clear, then store addr | 1 with the upper
+	 * bits 0. Writing back the 0x0102 the register reads in bits 63:48
+	 * hangs the AP (RUN542). The register keeps bits 35:11.
+	 */
+	{
+		/* non-posted, as all SoC MMIO here: posted writes hang the AP */
+		void __iomem *fender = ioremap_np(agx->fender + 0x1000, 0x100);
+		u32 st = 0;
+
+		if (!fender) {
+			ret = -ENOMEM;
+			goto out_segs;
+		}
+		ret = readl_poll_timeout(fender + 0x18, st, !(st & 0x1f), 10, 100000);
+		iounmap(fender);
+		if (ret) {
+			dev_err(dev, "fender not ready (%#x)\n", st);
+			goto out_segs;
+		}
+	}
+	ret = agx_window(dev, window, phys, phys + text_len, data_phys);
+	if (ret)
+		goto out_segs;
+	writeq(phys | AGX_BOOT_LOCK, boot);
+	if ((readq(boot) & (GENMASK_ULL(35, 11) | AGX_BOOT_LOCK)) != (phys | AGX_BOOT_LOCK)) {
+		dev_err(dev, "boot address did not stick (%#llx)\n", readq(boot));
+		ret = -EIO;
+		goto out_segs;
+	}
+	agx_loaded_segs = segs;
+	agx->segs = segs;
+	agx->nsegs = 2;
+	dev_info(dev, "loaded %s: __TEXT %#llx bytes at %pa, __DATA %#llx at %pa\n",
+		 AGX_FW_NAME, tsize, &phys, dsize, &data_phys);
+	ret = 0;
+	goto out;
+out_segs:
+	kfree(segs);
+out_free:
+	__free_pages(pages, get_order(total));
+out:
+	release_firmware(fw);
+	return ret;
+}
+
 int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 {
 	struct device *dev = agx->dev;
