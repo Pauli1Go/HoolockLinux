@@ -30,6 +30,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/bitfield.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -147,6 +148,9 @@ struct s3c24xx_uart_port {
 	struct clk			*baudclk;
 	struct uart_port		port;
 	const struct s3c24xx_serial_drv_data	*drv_data;
+
+	/* apple,osr-search: try every oversampling rate (Apple S5L type only) */
+	bool				osr_search;
 
 	/* reference to platform data */
 	const struct s3c2410_uartcfg	*cfg;
@@ -1365,6 +1369,44 @@ static void s3c24xx_serial_setsource(struct uart_port *port, u8 clk_sel)
 	wr_regl(port, S3C2410_UCON, ucon);
 }
 
+/*
+ * Apple's own UART driver tries every oversampling rate from 16 down to 4
+ * (UBRDIV[19:16] holds 16 - OSR, UBRDIV[15:0] the divisor - 1) and keeps the
+ * closest result. With a 24 MHz clock that is the only way to 1 Mbaud (OSR
+ * 12, divisor 2; OSR 16 gives 750 kbaud). Used only for ports with
+ * apple,osr-search; the fractional divider stays 0 there.
+ */
+#define APPLE_UBRDIV_DIV		GENMASK(15, 0)
+#define APPLE_UBRDIV_OSR		GENMASK(19, 16)
+#define APPLE_MAX_OVERSAMPLING		16
+#define APPLE_MIN_OVERSAMPLING		4
+
+static bool apple_s5l_serial_osr_search(unsigned long rate, unsigned int req_baud,
+					unsigned int *baud, unsigned int *quot)
+{
+	unsigned long best_dev = ULONG_MAX;
+	unsigned int osr;
+
+	for (osr = APPLE_MAX_OVERSAMPLING; osr >= APPLE_MIN_OVERSAMPLING; osr--) {
+		unsigned long div = DIV_ROUND_CLOSEST(rate, (unsigned long)osr * req_baud);
+		unsigned long b, dev;
+
+		if (!div || div > FIELD_MAX(APPLE_UBRDIV_DIV) + 1)
+			continue;
+
+		b = rate / (div * osr);
+		dev = abs_diff(b, (unsigned long)req_baud);
+		if (dev < best_dev) {
+			best_dev = dev;
+			*baud = b;
+			*quot = FIELD_PREP(APPLE_UBRDIV_DIV, div - 1) |
+				FIELD_PREP(APPLE_UBRDIV_OSR, APPLE_MAX_OVERSAMPLING - osr);
+		}
+	}
+
+	return best_dev != ULONG_MAX;
+}
+
 static unsigned int s3c24xx_serial_getclk(struct s3c24xx_uart_port *ourport,
 			unsigned int req_baud, struct clk **best_clk,
 			u8 *clk_num)
@@ -1396,7 +1438,14 @@ static unsigned int s3c24xx_serial_getclk(struct s3c24xx_uart_port *ourport,
 			continue;
 		}
 
-		if (ourport->info->has_divslot) {
+		if (ourport->osr_search) {
+			if (!apple_s5l_serial_osr_search(rate, req_baud, &baud, &quot)) {
+				clk_put(clk);
+				continue;
+			}
+			/* the full register value: undo the decrement below */
+			quot++;
+		} else if (ourport->info->has_divslot) {
 			unsigned long div = rate / req_baud;
 
 			/* The UDIVSLOT register on the newer UARTs allows us to
@@ -1506,7 +1555,7 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 		ourport->baudclk_rate = clk ? clk_get_rate(clk) : 0;
 	}
 
-	if (ourport->info->has_divslot) {
+	if (ourport->info->has_divslot && !ourport->osr_search) {
 		unsigned int div = ourport->baudclk_rate / baud;
 
 		if (cfg->has_fracval) {
@@ -1965,6 +2014,8 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 
 	ourport->baudclk = ERR_PTR(-EINVAL);
 	ourport->info = &ourport->drv_data->info;
+	ourport->osr_search = np && ourport->info->type == TYPE_APPLE_S5L &&
+			      of_property_read_bool(np, "apple,osr-search");
 	ourport->cfg = (dev_get_platdata(&pdev->dev)) ?
 			dev_get_platdata(&pdev->dev) :
 			&ourport->drv_data->def_cfg;
