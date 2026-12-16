@@ -42,6 +42,8 @@ struct macsmc_reboot {
 	struct apple_smc *smc;
 	struct notifier_block reboot_notify;
 	bool has_phra;
+	bool restart_off;	/* T8020 iPads: power off as iPadOS does, see macsmc_power_off() */
+	bool vbus;
 	u8 sim_shutdown_flag;
 
 	union {
@@ -99,10 +101,44 @@ static int macsmc_prepare_atomic(struct sys_off_data *data)
 	return NOTIFY_OK;
 }
 
+/*
+ * iPad Pro 2020 (J417, A12Z), from how iPadOS 18.1 shuts down: the SMC is
+ * never told off0 while USB power is present, it would start the machine
+ * again at once. Instead the boot state byte in the PMU scratchpad gets
+ * "power-off simulation" (set in the reboot notifier) and the machine
+ * restarts; iBoot then stays dark until the button is pressed or the cable
+ * is pulled, and powers off itself in the latter case. Without USB power
+ * the SMC is asked for 'susp', with iBoot's own BCSS/off0 as a fallback.
+ */
+static int macsmc_power_off_restart(struct macsmc_reboot *reboot)
+{
+	int i;
+
+	if (reboot->vbus) {
+		dev_info(reboot->dev, "USB power present: restart into iBoot's power-off state\n");
+		emergency_restart();
+		return NOTIFY_OK;
+	}
+
+	dev_info(reboot->dev, "Issuing power off (susp)\n");
+	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(susp)) >= 0)
+		mdelay(1000);
+	apple_smc_write_u8_atomic(reboot->smc, SMC_KEY(BCSS), 1);
+	for (i = 0; i < 11; i++) {
+		apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(off0));
+		mdelay(100);
+	}
+	WARN_ONCE(1, "Unable to power off system\n");
+	return NOTIFY_OK;
+}
+
 static int macsmc_power_off(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
 	u32 poweroff_key;
+
+	if (reboot->restart_off)
+		return macsmc_power_off_restart(reboot);
 
 	if (reboot->has_phra)
 		poweroff_key = SMC_KEY(off1);
@@ -165,6 +201,7 @@ static int macsmc_reboot_notify(struct notifier_block *this, unsigned long actio
 				shutdown_flag = reboot->sim_shutdown_flag;
 			else
 				shutdown_flag = 0;
+			reboot->vbus = vbus;
 		}
 		break;
 	default:
@@ -187,6 +224,16 @@ static int macsmc_reboot_notify(struct notifier_block *this, unsigned long actio
 	 * Without this, the device will just reboot. We make it optional in case it is no longer
 	 * necessary on newer hardware.
 	 */
+	if (reboot->nvm.shutdown_flag && reboot->restart_off) {
+		/* iPadOS keeps bits 0-2 and 5 of the byte (iBoot's) */
+		ret = nvmem_cell_get_u8(reboot->nvm.shutdown_flag);
+		if (ret < 0) {
+			dev_err(reboot->dev, "Failed to read shutdown_flag: %d\n", ret);
+			ret = 0;
+		}
+		shutdown_flag |= ret & 0x27;
+		dev_info(reboot->dev, "shutdown_flag 0x%02x -> 0x%02x\n", ret, shutdown_flag);
+	}
 	if (reboot->nvm.shutdown_flag &&
 	    nvmem_cell_set_u8(reboot->nvm.shutdown_flag, shutdown_flag) < 0)
 		dev_err(reboot->dev, "Failed to write shutdown_flag\n");
@@ -241,7 +288,8 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	reboot->dev = &pdev->dev;
 	reboot->smc = smc;
 
-	reboot->has_phra = (bool)of_device_get_match_data(&pdev->dev);
+	reboot->has_phra = (uintptr_t)of_device_get_match_data(&pdev->dev) == 1;
+	reboot->restart_off = (uintptr_t)of_device_get_match_data(&pdev->dev) == 2;
 
 	if (of_property_read_bool(pdev->dev.of_node, "prc-poweroff"))
 		reboot->sim_shutdown_flag = SHUTDOWN_FLAG_PWR_OFF_SIM_BATT_INDICATOR_ON;
@@ -312,6 +360,7 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 static const struct of_device_id macsmc_reboot_of_table[] = {
 	{ .compatible = "apple,smc-reboot", .data = (void*)true },
 	{ .compatible = "apple,t8015-smc-reboot", .data = (void*)false },
+	{ .compatible = "apple,t8027-smc-reboot", .data = (void*)2 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, macsmc_reboot_of_table);
