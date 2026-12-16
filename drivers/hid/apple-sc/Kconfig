@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config HID_APPLE_SMART_CONNECTOR
+	tristate "Apple iPad Smart Connector keyboards (draft)"
+	depends on I2C && SERIAL_DEV_BUS && OF
+	depends on ARCH_APPLE || COMPILE_TEST
+	select REGMAP_I2C
+	select NEW_LEDS
+	select LEDS_CLASS
+	help
+	  Draft driver for keyboards on the Smart Connector of the 2020
+	  iPad Pro (J417, A12Z): the Orion ID bus controller on I2C
+	  ("orion,bellatrix" in the ADT) with the accessory protocol on the
+	  ID bus (AID): the keyboard's HID endpoint as a HID device, the
+	  authentication reads and the iAP2 identification the accessory
+	  waits for, and the keyboard backlight as an LED.
+
+	  Tested with a Logitech Combo Touch. The high speed link on a UART
+	  (HSAID, Magic Keyboard) is in the code but untested and off unless
+	  apple_sc.hsaid=1 is given. The driver does nothing unless the
+	  device tree enables the orion node; the module parameter "stage"
+	  limits how far it goes (1: detection only, no accessory power;
+	  3, the default: a working keyboard).
+
+	  If unsure, say N.

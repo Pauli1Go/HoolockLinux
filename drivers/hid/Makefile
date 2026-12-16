@@ -183,4 +183,6 @@ obj-$(CONFIG_AMD_SFH_HID)       += amd-sfh-hid/
 
 obj-$(CONFIG_SURFACE_HID_CORE)  += surface-hid/
 
+obj-$(CONFIG_HID_APPLE_SMART_CONNECTOR) += apple-sc/
+
 obj-$(CONFIG_INTEL_THC_HID)     += intel-thc-hid/
