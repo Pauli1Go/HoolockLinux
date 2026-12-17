@@ -75,6 +75,7 @@ static const struct backlight_ops apple_pmic_bl_ops = {
 
 static int apple_pmic_bl_probe(struct platform_device *dev)
 {
+	u32 max;
 	struct backlight_device *bl;
 	struct backlight_properties props;
 	struct apple_pmic_bl *data;
@@ -95,6 +96,14 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 	memset(&props, 0, sizeof(struct backlight_properties));
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = APPLE_PMIC_BL_MAX_BRIGHTNESS;
+	/*
+	 * Optional limit from the device tree ("max-brightness" as in
+	 * backlight/common.yaml): the top of the register range can drive
+	 * the panel harder than the vendor firmware does.
+	 */
+	if (!of_property_read_u32(dev->dev.of_node, "max-brightness", &max) &&
+	    max > 0 && max < APPLE_PMIC_BL_MAX_BRIGHTNESS)
+		props.max_brightness = max;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
 	bl = devm_backlight_device_register(&dev->dev, dev->name, &dev->dev,
@@ -105,6 +114,11 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 	platform_set_drvdata(dev, data);
 
 	bl->props.brightness = apple_pmic_bl_get_brightness(bl);
+	if (bl->props.brightness > bl->props.max_brightness) {
+		/* the bootloader leaves the register above the limit */
+		bl->props.brightness = bl->props.max_brightness;
+		backlight_update_status(bl);
+	}
 
 	return 0;
 }
