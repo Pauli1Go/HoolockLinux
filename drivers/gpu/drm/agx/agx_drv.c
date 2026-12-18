@@ -17,6 +17,7 @@
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  */
 
+#include <linux/dma-fence-array.h>
 #include <drm/asahi_drm.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -550,6 +551,30 @@ static void agx_job_free(struct agx_job *job)
 	kfree(job);
 }
 
+/*
+ * Make job wait for the end of the job behind fence. The scheduler drops a
+ * dependency on a job of the same entity (a queue here) and shortens one on
+ * another entity of the same scheduler to "scheduled", so the fence goes
+ * into an array of one, which has a context of its own.
+ */
+static int agx_order_dep(struct drm_sched_job *job, struct dma_fence *fence)
+{
+	struct dma_fence_array *array;
+	struct dma_fence **f;
+
+	f = kmalloc(sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	f[0] = dma_fence_get(fence);
+	array = dma_fence_array_create(1, f, dma_fence_context_alloc(1), 1);
+	if (!array) {
+		dma_fence_put(f[0]);
+		kfree(f);
+		return -ENOMEM;
+	}
+	return drm_sched_job_add_dependency(job, &array->base);
+}
+
 static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct drm_asahi_submit *args = data;
@@ -644,18 +669,26 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	}
 
 	/*
-	 * Nothing fails from here on. Each job waits for the last job of the
-	 * other kind: a render and a compute job never overlap in the firmware,
-	 * which runs their queues side by side.
+	 * Nothing fails from here on. Each job waits for the end of the last
+	 * job of the other kind: the firmware runs their queues side by side,
+	 * and a render and a compute job must not overlap.
 	 */
 	mutex_lock(&agx->dep_lock);
 	for (i = 0; i < n; i++) {
 		bool kind = jobs[i]->render;
 
 		if (agx->last[!kind] && !dma_fence_is_signaled(agx->last[!kind]) &&
-		    drm_sched_job_add_dependency(&jobs[i]->base, dma_fence_get(agx->last[!kind])))
+		    agx_order_dep(&jobs[i]->base, agx->last[!kind]))
 			dev_warn_once(drm->dev, "job without its order dependency\n");
 		drm_sched_job_arm(&jobs[i]->base);
+		/*
+		 * All queues run on the one scheduler, which takes a dependency
+		 * on one of its own jobs as met once that job is scheduled. The
+		 * firmware runs compute and render side by side, so whoever waits
+		 * for this job (the order above, an in-sync) must wait for its end.
+		 */
+		set_bit(DRM_SCHED_FENCE_DONT_PIPELINE,
+			&jobs[i]->base.s_fence->finished.flags);
 		dma_fence_put(agx->last[kind]);
 		agx->last[kind] = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		if (i == n - 1)
